@@ -8,6 +8,9 @@ from ipaddress import ip_address
 from urllib.parse import urlsplit, urlunsplit
 
 from mininode_api.web_inspector.fetcher import normalize_url
+from mininode_api.web_inspector.selector import (
+    candidate_identity, classify_page_candidates, policy_candidate_priority,
+)
 from mininode_api.web_inspector.models import (
     EvidenceContract, FormEvidence, LinkEvidence, PageEvidence,
 )
@@ -526,6 +529,64 @@ def _privacy_match(link: LinkEvidence) -> tuple[bool, str]:
     return False, "low"
 
 
+def _safe_policy_identity(url: str) -> str | None:
+    """Normalize an untrusted link safely, preserving its functional query."""
+    try:
+        return candidate_identity(normalize_url(url))
+    except (TypeError, ValueError):
+        return None
+
+
+def _observed_policy_links(contract: EvidenceContract) -> list[tuple[LinkEvidence, str]]:
+    """Well-formed public policy links, independent of crawler eligibility.
+
+    A malformed href is not usable evidence of a reachable privacy policy.
+    In particular, a malformed port must never abort the whole diagnostic.
+    """
+    observed = []
+    for link in contract.links:
+        if _public_source_url(link.url) is None:
+            continue
+        try:
+            matched, confidence = _privacy_match(link)
+        except (TypeError, ValueError):
+            continue
+        if matched:
+            observed.append((link, confidence))
+    return observed
+
+
+def _policy_candidates(contract: EvidenceContract) -> list[tuple[LinkEvidence, str]]:
+    """Use the crawler's same-host policy eligibility; keep external links.
+
+    News/blog pages and excluded formats must not be selected by PRV-003 when
+    the adaptive crawler would deliberately refuse to inspect them.
+    """
+    raw = _observed_policy_links(contract)
+    home = contract.target.final_url or contract.target.requested_url
+    home_host = (urlsplit(home).hostname or "").lower()
+    same_host = [
+        link for link, _ in raw
+        if _same_site((urlsplit(link.url).hostname or "").lower(), home_host)
+    ]
+    eligible = {
+        candidate_identity(candidate.url)
+        for candidate in classify_page_candidates(home, same_host)
+        if candidate.category == "privacy"
+    }
+    selected = []
+    for link, confidence in raw:
+        if not _same_site((urlsplit(link.url).hostname or "").lower(), home_host):
+            # External policies retain PRV-003's attribution checks, even
+            # though the same-host crawler cannot add them to its page set.
+            selected.append((link, confidence))
+            continue
+        identity = _safe_policy_identity(link.url)
+        if identity is not None and identity in eligible:
+            selected.append((link, confidence))
+    return selected
+
+
 def _inspection_sufficient(contract: EvidenceContract) -> bool:
     return contract.target.final_url is not None and contract.inspection.pages_analyzed > 0
 
@@ -576,19 +637,13 @@ def _policy_attribution(contract: EvidenceContract, candidates: list[tuple[LinkE
         if _same_site((urlsplit(link.url).hostname or "").lower(), target_host)
     ]
     if same_site_links:
-        def candidate_rank(link: LinkEvidence) -> tuple[bool, bool]:
-            path = urlsplit(link.url).path.lower().rstrip("/")
-            explicit_policy = (
-                _contains_phrase(link.text, (
-                    "politica de privacidad", "privacy policy",
-                    "aviso de privacidad", "politica de proteccion de datos",
-                ))
-                or path.startswith("/legal/privacy")
-                or path.endswith("/privacy-policy")
-                or path.endswith("/politica-de-privacidad")
-            )
+        def candidate_rank(link: LinkEvidence) -> tuple[int, bool, str]:
             inspected = _normalized_url(link.url) in pages
-            return (not explicit_policy, not inspected)
+            return (
+                policy_candidate_priority(link.url, link.text),
+                not inspected,
+                _normalized_url(link.url),
+            )
 
         selected = min(same_site_links, key=candidate_rank)
         safe_url = _public_source_url(selected.url)
@@ -676,15 +731,114 @@ def _policy_attribution(contract: EvidenceContract, candidates: list[tuple[LinkE
     }
 
 
-def selected_policy_candidate_url(contract: EvidenceContract) -> str | None:
-    """Return the selected candidate URL for internal inspection only."""
-    candidates = [
-        (link, confidence)
-        for link in contract.links
-        for matched, confidence in [_privacy_match(link)]
-        if matched
+def _explicit_policy_document_link(link: LinkEvidence) -> bool:
+    """Strong *link* signal, not proof of the linked document's content."""
+    leaf = urlsplit(link.url).path.rstrip("/").rsplit("/", 1)[-1].lower()
+    return leaf in {
+        "privacy-policy", "privacy-notice", "politica-de-privacidad",
+        "politica-de-proteccion-de-datos", "aviso-de-privacidad",
+        "proteccion-de-datos", "data-protection",
+    }
+
+
+def _substantive_policy_disclosure(page: PageEvidence | None) -> bool:
+    """Avoid calling a marketing page a policy based on 'Privacy' alone."""
+    if page is None:
+        return False
+    body = _normalize(page.content_text or page.visible_text or "")
+    data_subject = _contains_phrase(body, (
+        "datos personales", "personal data", "personal information",
+        "informacion personal", "informacion de caracter personal",
+    ))
+    legal_context = _contains_phrase(body, (
+        "responsable del tratamiento", "derechos de los titulares",
+        "ejercer sus derechos", "ejercer derechos",
+        "data controller", "data subject rights", "exercise your rights",
+        "retencion de datos", "data retention",
+    ))
+    # An explicit channel for exercising privacy rights is itself strong
+    # evidence of a policy document, even when a short text sample does not
+    # separately repeat "personal data". Never accept a bare "Privacy" title.
+    rights_disclosure = _contains_phrase(body, (
+        "ejercer derechos de privacidad", "ejercer sus derechos de privacidad",
+        "ejercer derechos de los titulares", "ejercicio de derechos de privacidad",
+        "exercise your privacy rights", "exercise your data protection rights",
+    ))
+    return rights_disclosure or (data_subject and legal_context)
+
+
+def _resolved_policy_attribution(
+    contract: EvidenceContract,
+    observed: list[tuple[LinkEvidence, str]],
+    candidates: list[tuple[LinkEvidence, str]],
+) -> dict:
+    """Respect the crawler limit without treating excluded policies as absent.
+
+    An explicit observed /blog/privacy-policy is not readable under current
+    crawling rules. It must not be silently replaced with an unverified
+    generic /privacy product page. A proven general policy still wins.
+    """
+    attribution = _policy_attribution(contract, candidates)
+    home = contract.target.final_url or contract.target.requested_url
+    home_host = (urlsplit(home).hostname or "").lower()
+    selectable = {
+        identity
+        for link, _ in candidates
+        if _same_site((urlsplit(link.url).hostname or "").lower(), home_host)
+        for identity in [_safe_policy_identity(link.url)]
+        if identity is not None
+    }
+    excluded = [
+        link for link, _ in observed
+        if _same_site((urlsplit(link.url).hostname or "").lower(), home_host)
+        for identity in [_safe_policy_identity(link.url)]
+        if identity is not None and identity not in selectable
     ]
-    return _policy_attribution(contract, candidates).get("_selected_policy_url")
+    if not excluded:
+        return attribution
+
+    status = attribution.get("policy_attribution")
+    unresolved = status in {"none", "third_party"}
+    if status == "own":
+        selected_url = attribution.get("_selected_policy_url")
+        selected_link = next(
+            (
+                link for link, _ in candidates
+                if _safe_policy_identity(link.url) == _safe_policy_identity(selected_url)
+            ),
+            None,
+        )
+        weak_candidate = selected_link is not None and (
+            policy_candidate_priority(selected_link.url, selected_link.text) >= 2
+        )
+        explicit_excluded = any(_explicit_policy_document_link(link) for link in excluded)
+        inspected_document = _substantive_policy_disclosure(
+            _selected_policy_page(contract, selected_url)
+        )
+        unresolved = bool(weak_candidate and explicit_excluded and not inspected_document)
+
+    if not unresolved:
+        return attribution
+    public_sources = sorted({
+        source for link in excluded
+        if (source := _public_source_url(link.url))
+    })
+    return {
+        "policy_attribution": "unknown",
+        "attribution_signals": ["observed_policy_not_inspectable"],
+        "source_urls": public_sources,
+        "technical_error": True,
+        "confidence": "low",
+    }
+
+
+def selected_policy_candidate_url(contract: EvidenceContract) -> str | None:
+    """Return the candidate chosen by the same policy used for PRV-003."""
+    observed = _observed_policy_links(contract)
+    candidates = _policy_candidates(contract)
+    return _resolved_policy_attribution(contract, observed, candidates).get(
+        "_selected_policy_url"
+    )
 
 
 def _selected_policy_page(contract: EvidenceContract, selected_url: str | None) -> PageEvidence | None:
@@ -1608,28 +1762,31 @@ def _contact_form(form: FormEvidence, contract: EvidenceContract) -> bool:
 def adapt_evidence(contract: EvidenceContract) -> dict[str, dict]:
     """Return deterministic, minimized evidence for the active controls."""
     sufficient = _inspection_sufficient(contract)
-    candidates = [(link, confidence) for link in contract.links for matched, confidence in [_privacy_match(link)] if matched]
-    policy_confidence = "high" if any(confidence == "high" for _, confidence in candidates) else "medium"
+    observed = _observed_policy_links(contract)
+    candidates = _policy_candidates(contract)
+    policy_confidence = "high" if any(confidence == "high" for _, confidence in observed) else "medium"
 
-    prv001 = {"confidence": policy_confidence if candidates else ("high" if sufficient else "low")}
+    prv001 = {"confidence": policy_confidence if observed else ("high" if sufficient else "low")}
     if sufficient:
-        prv001["policy_visible"] = bool(candidates)
+        # The crawler may exclude /blog/ or /news/, but the visible link
+        # still exists; non-inspection must not become a false absence.
+        prv001["policy_visible"] = bool(observed)
     else:
         prv001["technical_error"] = True
 
-    # PRV-002 and the documentary checks must refer to the same policy
-    # selected by PRV-003. A commercial /privacy/ page is not proof that
-    # a separately selected /legal/privacy/ document is accessible.
-    prv003 = _policy_attribution(contract, candidates)
+    # PRV-003 and the adaptive planner resolve the *same* policy decision.
+    # A generic product page cannot borrow evidence from an explicit but
+    # uninspectable policy link.
+    prv003 = _resolved_policy_attribution(contract, observed, candidates)
     if not sufficient:
         prv003["technical_error"] = True
         prv003["confidence"] = "low"
 
     prv002: dict = {
-        "policy_link_found": bool(candidates),
-        "confidence": policy_confidence if candidates else ("high" if sufficient else "low"),
+        "policy_link_found": bool(observed),
+        "confidence": policy_confidence if observed else ("high" if sufficient else "low"),
     }
-    if candidates:
+    if observed:
         selected_url = prv003.get("_selected_policy_url")
         selected_page = _selected_policy_page(contract, selected_url)
         if selected_page is not None:

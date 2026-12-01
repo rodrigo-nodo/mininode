@@ -420,3 +420,73 @@ def test_public_serialization_excludes_internal_form_evidence():
         "source_url", "action", "method", "fields", "checkboxes", "nearby_text",
         "privacy_links",
     }
+
+
+@pytest.mark.parametrize("href", [
+    "https://example.com:bad/privacy",
+    "https://example.com:65536/privacy",
+    "https://[::1/privacy",
+])
+def test_malformed_privacy_anchor_does_not_block_page_extraction(href):
+    html = (
+        '<main><h1>Inicio</h1><p>Información general del sitio.</p>'
+        f'<a href="{href}">Privacy policy</a>'
+        '<a href="/legal/privacy-policy">Privacy policy</a></main>'
+    )
+    page = extract_page(html, "https://example.com/")
+    assert any(link.url == "https://example.com/legal/privacy-policy" for link in page.links)
+    assert href not in [link.url for link in page.links]
+
+
+@pytest.mark.parametrize("bad_href", [
+    "https://example.com:bad/privacy",
+    "https://example.com:65536/privacy",
+    "https://[::1/privacy",
+])
+def test_malformed_form_privacy_link_does_not_abort_extraction(bad_href):
+    html = (
+        '<main><section><form action="/send">'
+        '<input name="email" type="email">'
+        f'<a href="{bad_href}">Privacy policy</a>'
+        '<a href="/privacy-policy">Privacy policy</a>'
+        '</form></section></main>'
+    )
+    page = extract_page(html, "https://example.com/")
+    assert len(page.forms) == 1
+    assert [link.url for link in page.forms[0].privacy_links] == [
+        "https://example.com/privacy-policy"
+    ]
+
+
+@pytest.mark.parametrize("bad_action", [
+    "https://[::1/privacy",
+    "https://example.com:bad/submit",
+    "https://example.com:65536/submit",
+])
+def test_malformed_form_action_preserves_fields_and_privacy_links(bad_action):
+    page = extract_page(
+        '<main><form action="' + bad_action + '">'
+        '<label>Correo <input type="email" name="email" required></label>'
+        '<textarea name="message"></textarea>'
+        '<a href="/legal/privacy-policy">Política de privacidad</a>'
+        '</form></main>',
+        "https://example.com/",
+    )
+    assert len(page.forms) == 1
+    form = page.forms[0]
+    assert form.action == ""  # Unknown, not a fabricated secure submission endpoint.
+    assert [(field.name, field.type) for field in form.fields] == [
+        ("email", "email"), ("message", "textarea"),
+    ]
+    assert [item.url for item in form.privacy_links] == [
+        "https://example.com/legal/privacy-policy"
+    ]
+    assert any(link.url.endswith("/legal/privacy-policy") for link in page.links)
+
+
+def test_omitted_form_action_keeps_html_default_behavior():
+    page = extract_page(
+        '<main><form><input type="email" name="email"></form></main>',
+        "https://example.com/contact",
+    )
+    assert page.forms[0].action == "https://example.com/contact"
