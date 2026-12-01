@@ -8,7 +8,7 @@ sys.path.insert(0, str(BACKEND_SRC))
 
 from mininode_api.domain_packs.privacy.evaluator import evaluate_control  # noqa: E402
 from mininode_api.domain_packs.privacy.evidence_adapter import (  # noqa: E402
-    _recipient_clauses, adapt_evidence,
+    _recipient_clauses, adapt_evidence, selected_policy_candidate_url,
 )
 from mininode_api.web_inspector.extractor import extract_page  # noqa: E402
 from mininode_api.web_inspector.models import (  # noqa: E402
@@ -2610,3 +2610,96 @@ def test_malformed_policy_href_does_not_hide_valid_own_policy(bad_url):
     assert adapted["PRV-001"]["policy_visible"] is True
     assert adapted["PRV-003"]["source_urls"] == [legal]
     assert adapted["PRV-002"]["policy_accessible"] is True
+
+
+def test_explicit_excluded_policy_is_not_replaced_by_commercial_privacy_page():
+    home = "https://example.com/"
+    excluded = f"{home}blog/privacy-policy"
+    product = f"{home}privacy"
+    evidence = contract(
+        links=[
+            LinkEvidence(product, "Privacy", home),
+            LinkEvidence(excluded, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(product, 200, "Privacy", "text/html",
+                         visible_text="Privacy scanning services for businesses."),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-001"]["policy_visible"] is True
+    assert adapted["PRV-002"]["policy_link_found"] is True
+    assert adapted["PRV-002"]["technical_error"] is True
+    assert adapted["PRV-003"]["policy_attribution"] == "unknown"
+    assert adapted["PRV-003"]["source_urls"] == [excluded]
+    assert evaluate_control("PRV-003", adapted["PRV-003"])["result"] == "not_evaluable"
+    assert selected_policy_candidate_url(evidence) is None
+    for code in ("PRV-004", "PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert evaluate_control(
+            code, adapted[code], {"PRV-003": "not_evaluable"}
+        )["result"] == "not_evaluable"
+
+
+def test_explicit_excluded_policy_does_not_hide_inspected_substantive_general_policy():
+    home = "https://example.com/"
+    excluded = f"{home}news/privacy-policy"
+    general = f"{home}privacy"
+    evidence = contract(
+        links=[
+            LinkEvidence(excluded, "Privacy policy", home),
+            LinkEvidence(general, "Privacy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(general, 200, "Privacy", "text/html",
+                         visible_text="Tratamos datos personales. Somos el responsable "
+                                      "del tratamiento. Para ejercer derechos de los "
+                                      "titulares escriba a privacy@example.com."),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-003"]["policy_attribution"] == "own"
+    assert adapted["PRV-003"]["source_urls"] == [general]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+    assert selected_policy_candidate_url(evidence) == general
+
+
+def test_explicit_excluded_policy_does_not_displace_another_inspectable_legal_document():
+    home = "https://example.com/"
+    excluded = f"{home}blog/privacy-policy"
+    general = f"{home}legal/privacy-policy"
+    evidence = contract(
+        links=[
+            LinkEvidence(excluded, "Privacy policy", home),
+            LinkEvidence(general, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(general, 200, "Privacy policy", "text/html"),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-003"]["policy_attribution"] == "own"
+    assert adapted["PRV-003"]["source_urls"] == [general]
+    assert selected_policy_candidate_url(evidence) == general
+
+
+def test_excluded_unrelated_article_does_not_override_inspected_generic_policy():
+    home = "https://example.com/"
+    article = f"{home}blog/privacy-guidance"
+    general = f"{home}privacy"
+    evidence = contract(
+        links=[
+            LinkEvidence(article, "Privacy guidance", home),
+            LinkEvidence(general, "Privacy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(general, 200, "Privacy", "text/html",
+                         visible_text="Information about our privacy program."),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-003"]["policy_attribution"] == "own"
+    assert adapted["PRV-003"]["source_urls"] == [general]
