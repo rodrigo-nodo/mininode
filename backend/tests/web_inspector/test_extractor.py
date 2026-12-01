@@ -456,3 +456,37 @@ def test_malformed_form_privacy_link_does_not_abort_extraction(bad_href):
     assert [link.url for link in page.forms[0].privacy_links] == [
         "https://example.com/privacy-policy"
     ]
+
+
+@pytest.mark.parametrize("bad_action", [
+    "https://[::1/privacy",
+    "https://example.com:bad/submit",
+    "https://example.com:65536/submit",
+])
+def test_malformed_form_action_preserves_fields_and_privacy_links(bad_action):
+    page = extract_page(
+        '<main><form action="' + bad_action + '">'
+        '<label>Correo <input type="email" name="email" required></label>'
+        '<textarea name="message"></textarea>'
+        '<a href="/legal/privacy-policy">Política de privacidad</a>'
+        '</form></main>',
+        "https://example.com/",
+    )
+    assert len(page.forms) == 1
+    form = page.forms[0]
+    assert form.action == ""  # Unknown, not a fabricated secure submission endpoint.
+    assert [(field.name, field.type) for field in form.fields] == [
+        ("email", "email"), ("message", "textarea"),
+    ]
+    assert [item.url for item in form.privacy_links] == [
+        "https://example.com/legal/privacy-policy"
+    ]
+    assert any(link.url.endswith("/legal/privacy-policy") for link in page.links)
+
+
+def test_omitted_form_action_keeps_html_default_behavior():
+    page = extract_page(
+        '<main><form><input type="email" name="email"></form></main>',
+        "https://example.com/contact",
+    )
+    assert page.forms[0].action == "https://example.com/contact"
