@@ -65,14 +65,16 @@ def policy_candidate_priority(url: str, text: str = "") -> int:
     general_names = {
         "privacy", "privacidad", "proteccion-de-datos", "data-protection",
     }
-    languages = {
-        "en", "es", "pt", "fr", "de", "it", "nl", "ca",
-        "ja", "ko", "zh", "pl", "sv",
-    }
-    is_locale = bool(segments and (
-        segments[0] in languages or
-        any(re.fullmatch(fr"{language}-[a-z]{{2}}", segments[0]) for language in languages)
-    ))
+    # Recognize the structure of a language prefix (BCP-47 style), rather
+    # than a short closed list. That covers ru, tr, fil, pt-br, zh-hant-tw,
+    # etc. Country/region-only directory names do not become languages.
+    locale_pattern = r"[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?"
+    region_only = {"us", "uk", "eu", "usa"}
+    is_locale = bool(
+        segments
+        and segments[0] not in region_only
+        and re.fullmatch(locale_pattern, segments[0])
+    )
     relative = segments[1:] if is_locale else segments
     locale_offset = 1 if is_locale else 0
 
