@@ -52,19 +52,27 @@ el scoring continúa en `0.3`. Hasta el merge y despliegue del PR, DEV sigue
 en framework `0.13`. `0.14` prioriza documentos bajo rutas legales
 explícitas (como `/legal/privacy-policy` y `/legal/privacy`) frente
 a páginas comerciales ambiguas `/privacy`, y reconoce políticas
-generales en la raíz o con prefijo de idioma. Una ruta regional o
-temática anidada no adquiere prioridad general por su sufijo o título.
-Es una heurística conservadora, no una prueba del contenido documental.
+generales en la raíz o con prefijos de idioma de estructura BCP-47
+(por ejemplo, `ru`, `tr` y `pt-br`) sin una lista cerrada de idiomas.
+Los prefijos regionales aislados (`us`, `uk`, `eu`) no se equiparan a
+un idioma. Una ruta regional o temática anidada no adquiere prioridad
+general por su sufijo o título. Es una heurística conservadora, no
+una prueba del contenido documental.
 Para un mismo hostname el rastreador y PRV-003 comparten elegibilidad y
 ranking. **Un enlace de política visible pero excluido de inspección**
 (por ejemplo, bajo /news o /blog) se conserva como evidencia de
 existencia para PRV-001; PRV-002 y PRV-003 quedan `not_evaluable` si
 no existe otra política evaluable, y los controles documentales
-dependientes no atribuyen contenido que no fue inspeccionado. Las
-políticas externas mantienen su atribución conservadora.
+dependientes no atribuyen contenido que no fue inspeccionado. Cuando una política explícita excluida de inspección coexiste
+con una página comercial genérica `/privacy`, la atribución se conserva
+como `not_evaluable` salvo evidencia documental suficiente en la página
+genérica ya inspeccionada. El planificador y PRV-003 comparten esa decisión;
+las políticas externas mantienen su atribución conservadora.
 La extracción pasiva descarta enlaces HTML con sintaxis de URL
 malformada y la adaptación rechaza puertos inválidos o fuera de
 rango sin interrumpir el diagnóstico ni atribuir política inexistente.
+Las acciones de formularios explícitamente malformadas permanecen
+desconocidas; no se sustituyen por una URL aparentemente segura.
 No amplía el presupuesto de páginas,
 no cambia límites SSRF/robots ni añade solicitudes de otra naturaleza.
 Puede modificar las evidencias, controles y resultados; por eso los
