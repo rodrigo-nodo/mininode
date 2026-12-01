@@ -405,6 +405,23 @@ def _links(soup: BeautifulSoup, source_url: str) -> list[LinkEvidence]:
     return result
 
 
+def _form_action_url(source_url: str, action: str | None) -> str:
+    """Resolve an inert form action, without inventing a valid endpoint.
+
+    An omitted/empty action submits to the containing page per HTML rules.
+    An explicitly malformed URL is unknown; never replace it with the
+    containing page (which would falsely imply secure form transport).
+    """
+    if not action:
+        return source_url
+    try:
+        resolved = urljoin(source_url, action)
+        normalize_url(resolved)  # Detect malformed IPv6 and invalid/out-of-range ports.
+        return resolved
+    except (TypeError, ValueError):
+        return ""
+
+
 def _forms(soup: BeautifulSoup, source_url: str) -> list[FormEvidence]:
     results: list[FormEvidence] = []
     for form in soup.find_all("form"):
@@ -438,7 +455,7 @@ def _forms(soup: BeautifulSoup, source_url: str) -> list[FormEvidence]:
                     privacy_links.append(LinkEvidence(url, _text(anchor), source_url))
         results.append(FormEvidence(
             source_url=source_url,
-            action=urljoin(source_url, str(form.get("action") or source_url)),
+            action=_form_action_url(source_url, str(form.get("action") or "").strip()),
             method=str(form.get("method") or "get").lower(),
             fields=fields,
             checkboxes=checkboxes,
