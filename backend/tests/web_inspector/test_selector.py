@@ -267,3 +267,28 @@ def test_malformed_port_does_not_break_candidate_classification():
     # the fetcher's target validation still governs whether it can be fetched.
     selected = select_pages(homepage, candidates, limit=2)
     assert selected == [homepage, good]
+
+
+def test_general_policy_with_unlisted_language_prefix_beats_ambiguous_product():
+    home = "https://example.com/"
+    product = f"{home}privacy"
+    for local in (
+        f"{home}ru/legal/privacy-policy",
+        f"{home}tr/legal/privacy-policy",
+        f"{home}fil/legal/privacy-policy",
+        f"{home}pt-br/legal/privacy-policy",
+        f"{home}zh-hant-tw/legal/privacy-policy",
+    ):
+        assert policy_candidate_priority(local, "Privacy policy") == 1, local
+        candidates = links((product, "Privacy"), (local, "Privacy policy"))
+        assert select_pages(home, candidates, limit=2) == [home, local]
+        assert select_pages(home, reversed(candidates), limit=2) == [home, local]
+
+
+def test_country_only_path_does_not_masquerade_as_a_language():
+    for region in ("us", "uk", "eu", "california"):
+        regional = f"https://example.com/{region}/legal/privacy-policy"
+        assert policy_candidate_priority(regional, "Privacy policy") == 4
+        assert policy_candidate_priority(
+            "https://example.com/privacy-policy", "Privacy policy"
+        ) < policy_candidate_priority(regional, "Privacy policy")
