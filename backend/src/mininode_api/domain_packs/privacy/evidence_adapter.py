@@ -756,7 +756,15 @@ def _substantive_policy_disclosure(page: PageEvidence | None) -> bool:
         "data controller", "data subject rights", "exercise your rights",
         "retencion de datos", "data retention",
     ))
-    return data_subject and legal_context
+    # An explicit channel for exercising privacy rights is itself strong
+    # evidence of a policy document, even when a short text sample does not
+    # separately repeat "personal data". Never accept a bare "Privacy" title.
+    rights_disclosure = _contains_phrase(body, (
+        "ejercer derechos de privacidad", "ejercer sus derechos de privacidad",
+        "ejercer derechos de los titulares", "ejercicio de derechos de privacidad",
+        "exercise your privacy rights", "exercise your data protection rights",
+    ))
+    return rights_disclosure or (data_subject and legal_context)
 
 
 def _resolved_policy_attribution(
