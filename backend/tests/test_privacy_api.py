@@ -550,6 +550,27 @@ def test_root_policy_selected_ahead_of_regional_and_ambiguous_commercial_pages(m
     assert controls["PRV-002"]["result"] == "detected"
 
 
+def test_faq_is_not_a_localized_policy_and_does_not_hide_the_rights_channel(monkeypatch):
+    general, faq = f"{HOME}privacy", f"{HOME}faq/privacy-policy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, f'<a href="{faq}">Preguntas frecuentes de privacidad</a>'
+                         f'<a href="{general}">Privacidad</a>'),
+        faq: page(faq, "<title>Preguntas frecuentes sobre privacidad</title>"),
+        general: page(general, "<title>Política de privacidad</title>"
+                      "<main><p>Example SpA es responsable del tratamiento.</p>"
+                      "<p>Para ejercer derechos de privacidad escriba a "
+                      "privacidad@example.com.</p></main>"),
+    })
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [general]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == general
+    assert controls["PRV-006"]["source_url"] == general
+    assert controls["PRV-006"]["result"] == "detected"
+
+
 def test_v3_legal_policy_beats_commercial_root_privacy_end_to_end(monkeypatch):
     """B1: the legal directory beats the ambiguous commercial /privacy path."""
     legal = f"{HOME}legal/privacy-policy"

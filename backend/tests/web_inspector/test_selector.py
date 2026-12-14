@@ -285,6 +285,16 @@ def test_general_policy_with_unlisted_language_prefix_beats_ambiguous_product():
         assert select_pages(home, reversed(candidates), limit=2) == [home, local]
 
 
+def test_short_section_is_not_a_locale():
+    home = "https://example.com/"
+    general = f"{home}privacy"
+    for section in ("faq", "app", "qa"):
+        nested = f"{home}{section}/privacy-policy"
+        candidates = links((nested, "Privacy policy"), (general, "Privacy"))
+        assert policy_candidate_priority(nested, "Privacy policy") == 4
+        assert select_pages(home, candidates, limit=2) == [home, general]
+
+
 def test_country_only_path_does_not_masquerade_as_a_language():
     for region in ("us", "uk", "eu", "california"):
         regional = f"https://example.com/{region}/legal/privacy-policy"

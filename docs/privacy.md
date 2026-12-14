@@ -52,14 +52,17 @@ el scoring continúa en `0.3`. Hasta el merge y despliegue del PR, DEV sigue
 en framework `0.13`. `0.14` prioriza documentos bajo rutas legales
 explícitas (como `/legal/privacy-policy` y `/legal/privacy`) frente
 a páginas comerciales ambiguas `/privacy`, y reconoce políticas
-generales en la raíz o con prefijos de idioma de estructura BCP-47
-(por ejemplo, `ru`, `tr` y `pt-br`) sin una lista cerrada de idiomas.
-Los prefijos regionales aislados (`us`, `uk`, `eu`) no se equiparan a
-un idioma. Una ruta regional o temática anidada no adquiere prioridad
-general por su sufijo o título. Es una heurística conservadora, no
-una prueba del contenido documental.
+generales en la raíz o con prefijos de idioma reconocibles (por ejemplo,
+`ru`, `tr`, `fil` y `pt-br`). Un segmento aislado de tres letras
+no se interpreta como idioma por su formato; `fil` es una excepción
+explícita. Los segmentos regionales o temáticos, como `us` y `faq`,
+no adquieren prioridad general por su sufijo o título. Es una heurística
+conservadora, no una prueba del contenido documental.
 Para un mismo hostname el rastreador y PRV-003 comparten elegibilidad y
-ranking. **Un enlace de política visible pero excluido de inspección**
+ranking. Entre candidatos de igual prioridad la URL resuelve el empate
+de forma estable: leer otra página no cambia la política elegida ni
+acredita su acceso en PRV-002.
+**Un enlace de política visible pero excluido de inspección**
 (por ejemplo, bajo /news o /blog) se conserva como evidencia de
 existencia para PRV-001; PRV-002 y PRV-003 quedan `not_evaluable` si
 no existe otra política evaluable, y los controles documentales

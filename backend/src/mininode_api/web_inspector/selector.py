@@ -65,14 +65,18 @@ def policy_candidate_priority(url: str, text: str = "") -> int:
     general_names = {
         "privacy", "privacidad", "proteccion-de-datos", "data-protection",
     }
-    # Recognize the structure of a language prefix (BCP-47 style), rather
-    # than a short closed list. That covers ru, tr, fil, pt-br, zh-hant-tw,
-    # etc. Country/region-only directory names do not become languages.
-    locale_pattern = r"[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?"
-    region_only = {"us", "uk", "eu", "usa"}
+    # A bare three-letter slug is ambiguous: "faq" is a section, not
+    # evidence of a locale. Recognize known bare exceptions and structured
+    # tags with an explicit script or region, while keeping two-letter
+    # language prefixes and excluding known country/region-only routes.
+    locale_pattern = (
+        r"(?:[a-z]{2}|fil|"
+        r"[a-z]{2,3}(?:-[a-z]{4}(?:-(?:[a-z]{2}|[0-9]{3}))?|-(?:[a-z]{2}|[0-9]{3})))"
+    )
+    non_locale_sections = {"us", "uk", "eu", "usa", "faq", "qa"}
     is_locale = bool(
         segments
-        and segments[0] not in region_only
+        and segments[0] not in non_locale_sections
         and re.fullmatch(locale_pattern, segments[0])
     )
     relative = segments[1:] if is_locale else segments

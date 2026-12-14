@@ -631,17 +631,17 @@ def _policy_attribution(contract: EvidenceContract, candidates: list[tuple[LinkE
     organization_terms = _organization_terms(contract)
 
     # A product link ("Privacy Web") can precede a genuine legal policy.
-    # Prioritize explicit policy links while preferring inspected pages on ties.
+    # Keep same-site selection stable across fetch attempts: a successful
+    # fetch of a different, equally ranked page is not evidence of access
+    # to the selected policy.
     same_site_links = [
         link for link, _ in candidates
         if _same_site((urlsplit(link.url).hostname or "").lower(), target_host)
     ]
     if same_site_links:
-        def candidate_rank(link: LinkEvidence) -> tuple[int, bool, str]:
-            inspected = _normalized_url(link.url) in pages
+        def candidate_rank(link: LinkEvidence) -> tuple[int, str]:
             return (
                 policy_candidate_priority(link.url, link.text),
-                not inspected,
                 _normalized_url(link.url),
             )
 
