@@ -80,7 +80,11 @@ def _has_verified_email_markup(element: Tag) -> bool:
     """
     anchors = ([element] if element.name == "a" else []) + element.find_all("a", href=True)
     for anchor in anchors:
-        parsed = urlsplit(str(anchor.get("href") or ""))
+        try:
+            parsed = urlsplit(str(anchor.get("href") or ""))
+        except ValueError:
+            # Broken URL syntax in an unrelated anchor is not email evidence.
+            continue
         if parsed.scheme == "mailto" and EMAIL_RE.fullmatch(parsed.path or ""):
             return True
         if parsed.path == _CF_EMAIL_PATH and _CF_EMAIL_HEX.fullmatch(parsed.fragment or ""):
@@ -384,13 +388,38 @@ def _links(soup: BeautifulSoup, source_url: str) -> list[LinkEvidence]:
     seen: set[str] = set()
     for anchor in soup.find_all("a", href=True):
         href = str(anchor["href"]).strip()
-        if not href or href.startswith("#") or urlsplit(href).scheme.lower() in {"javascript", "data", "mailto", "tel"}:
+        if not href or href.startswith("#"):
             continue
-        url = urljoin(source_url, href)
+        try:
+            if urlsplit(href).scheme.lower() in {"javascript", "data", "mailto", "tel"}:
+                continue
+            url = urljoin(source_url, href)
+            normalize_url(url)  # Validate syntax/port without altering link identity.
+        except (TypeError, ValueError):
+            # Untrusted HTML can contain malformed IPv6, ports or URL syntax.
+            # Keep scanning other anchors instead of failing the diagnosis.
+            continue
         if url not in seen:
             seen.add(url)
             result.append(LinkEvidence(url, _text(anchor), source_url))
     return result
+
+
+def _form_action_url(source_url: str, action: str | None) -> str:
+    """Resolve an inert form action, without inventing a valid endpoint.
+
+    An omitted/empty action submits to the containing page per HTML rules.
+    An explicitly malformed URL is unknown; never replace it with the
+    containing page (which would falsely imply secure form transport).
+    """
+    if not action:
+        return source_url
+    try:
+        resolved = urljoin(source_url, action)
+        normalize_url(resolved)  # Detect malformed IPv6 and invalid/out-of-range ports.
+        return resolved
+    except (TypeError, ValueError):
+        return ""
 
 
 def _forms(soup: BeautifulSoup, source_url: str) -> list[FormEvidence]:
@@ -416,13 +445,17 @@ def _forms(soup: BeautifulSoup, source_url: str) -> list[FormEvidence]:
         for anchor in context.find_all("a", href=True):
             signal = f"{_text(anchor)} {anchor['href']}".lower()
             if any(term in signal for term in PRIVACY_SIGNALS):
-                url = urljoin(source_url, str(anchor["href"]))
+                try:
+                    url = urljoin(source_url, str(anchor["href"]))
+                    normalize_url(url)
+                except (TypeError, ValueError):
+                    continue
                 if url not in seen_privacy_links:
                     seen_privacy_links.add(url)
                     privacy_links.append(LinkEvidence(url, _text(anchor), source_url))
         results.append(FormEvidence(
             source_url=source_url,
-            action=urljoin(source_url, str(form.get("action") or source_url)),
+            action=_form_action_url(source_url, str(form.get("action") or "").strip()),
             method=str(form.get("method") or "get").lower(),
             fields=fields,
             checkboxes=checkboxes,
