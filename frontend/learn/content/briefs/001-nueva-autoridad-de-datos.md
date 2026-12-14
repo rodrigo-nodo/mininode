@@ -7,7 +7,7 @@ topics:
   - privacidad
   - regulacion
 country: CL
-updated: 2026-08
+updated: 2026-12
 reading_time: 4
 ---
 
@@ -15,7 +15,7 @@ Chile está entrando en una nueva etapa en protección de datos personales.
 
 La Ley N.º 21.719 moderniza la regulación chilena y crea la **Agencia de Protección de Datos Personales**, una institución especializada que tendrá un rol central en la supervisión y aplicación de las nuevas reglas.
 
-La ley entrará en vigencia el **1 de diciembre de 2026**.
+Las principales modificaciones de la Ley N.º 21.719 entrarán en vigencia el **15 de octubre de 2027**, conforme a la Ley N.º 21.855.
 
 El cambio no consiste únicamente en nuevas obligaciones. Chile contará con una autoridad dedicada específicamente a la protección de datos personales, con facultades para fiscalizar, resolver reclamaciones, dictar instrucciones y aplicar sanciones.
 
@@ -89,7 +89,7 @@ La entrada en vigencia del nuevo marco regulatorio será, por lo tanto, el comie
 
 ### Un nuevo escenario
 
-A partir del **1 de diciembre de 2026**, Chile contará con una institucionalidad considerablemente más robusta para la protección de datos personales.
+La entrada en vigencia de las principales modificaciones el **15 de octubre de 2027** marcará una nueva etapa para la protección de datos personales en Chile.
 
 La Agencia tendrá capacidades de supervisión, fiscalización, resolución de reclamaciones y sanción, además de un rol en la interpretación y desarrollo práctico de la regulación.
 
@@ -105,3 +105,4 @@ Seguir cómo la Agencia aplica la nueva regulación será el siguiente.
 
 - Ley N.º 21.719 - Regula la protección y el tratamiento de los datos personales y crea la Agencia de Protección de Datos Personales.
 - Biblioteca del Congreso Nacional de Chile - LeyChile.
+- [Ley N.º 21.855 (Diario Oficial)](https://www.diariooficial.interior.gob.cl/publicaciones/2026/11/23/44606/01/2907953.pdf#page=1), publicada el 23 de noviembre de 2026.
