@@ -27,6 +27,23 @@ ADDITIONAL = (
 EXCLUDED_WORDS = ("blog", "noticias", "news", "tags", "categorias", "paginacion", "archives")
 EXCLUDED_EXTENSIONS = (".pdf", ".zip", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg")
 
+# Two-letter language subtags from IANA (2026-11-30); also support "fil".
+# https://www.iana.org/assignments/language-subtag-registry/language-subtag-registry
+_POLICY_LANGUAGE_SUBTAGS = frozenset((
+    "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce "
+    "ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fil fj fo "
+    "fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik in "
+    "io is it iu iw ja ji jv jw ka kg ki kj kk kl km kn ko kr ks ku kv kw ky "
+    "la lb lg li ln lo lt lu lv mg mh mi mk ml mn mo mr ms mt my na nb nd ne "
+    "ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa "
+    "sc sd se sg sh si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk "
+    "tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu "
+).split())
+# Preserve the existing conservative treatment of bare regional slugs.
+_NON_LOCALE_POLICY_PREFIXES = frozenset({"us", "uk", "eu", "usa"})
+_POLICY_LOCALE_PATTERN = re.compile(r"([a-z]{2,3})(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?")
+
+
 
 @dataclass(frozen=True)
 class PageCandidate:
@@ -65,19 +82,14 @@ def policy_candidate_priority(url: str, text: str = "") -> int:
     general_names = {
         "privacy", "privacidad", "proteccion-de-datos", "data-protection",
     }
-    # A bare three-letter slug is ambiguous: "faq" is a section, not
-    # evidence of a locale. Recognize known bare exceptions and structured
-    # tags with an explicit script or region, while keeping two-letter
-    # language prefixes and excluding known country/region-only routes.
-    locale_pattern = (
-        r"(?:[a-z]{2}|fil|"
-        r"[a-z]{2,3}(?:-[a-z]{4}(?:-(?:[a-z]{2}|[0-9]{3}))?|-(?:[a-z]{2}|[0-9]{3})))"
-    )
-    non_locale_sections = {"us", "uk", "eu", "usa", "faq", "qa"}
+    # The shape of a route segment does not identify a language: "cl"
+    # and "faq" may look like locale tags without being language subtags.
+    prefix = segments[0] if segments else ""
+    locale = _POLICY_LOCALE_PATTERN.fullmatch(prefix)
     is_locale = bool(
-        segments
-        and segments[0] not in non_locale_sections
-        and re.fullmatch(locale_pattern, segments[0])
+        locale
+        and prefix not in _NON_LOCALE_POLICY_PREFIXES
+        and locale.group(1) in _POLICY_LANGUAGE_SUBTAGS
     )
     relative = segments[1:] if is_locale else segments
     locale_offset = 1 if is_locale else 0

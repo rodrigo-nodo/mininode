@@ -296,9 +296,13 @@ def test_short_section_is_not_a_locale():
 
 
 def test_country_only_path_does_not_masquerade_as_a_language():
-    for region in ("us", "uk", "eu", "california"):
+    for region in ("us", "uk", "eu", "california", "cl", "mx", "cl-cl", "faq-cl"):
         regional = f"https://example.com/{region}/legal/privacy-policy"
         assert policy_candidate_priority(regional, "Privacy policy") == 4
         assert policy_candidate_priority(
             "https://example.com/privacy-policy", "Privacy policy"
         ) < policy_candidate_priority(regional, "Privacy policy")
+        home = "https://example.com/"
+        general = f"{home}privacy"
+        candidates = links((regional, "Privacy policy"), (general, "Privacy"))
+        assert select_pages(home, candidates, limit=2) == [home, general]

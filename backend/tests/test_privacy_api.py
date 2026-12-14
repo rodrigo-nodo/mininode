@@ -550,12 +550,19 @@ def test_root_policy_selected_ahead_of_regional_and_ambiguous_commercial_pages(m
     assert controls["PRV-002"]["result"] == "detected"
 
 
-def test_faq_is_not_a_localized_policy_and_does_not_hide_the_rights_channel(monkeypatch):
-    general, faq = f"{HOME}privacy", f"{HOME}faq/privacy-policy"
+@pytest.mark.parametrize(
+    ("policy_path", "label"),
+    [
+        ("faq/privacy-policy", "Preguntas frecuentes de privacidad"),
+        ("cl/legal/privacy-policy", "Privacidad para Chile"),
+    ],
+)
+def test_non_language_prefix_does_not_hide_the_rights_channel(monkeypatch, policy_path, label):
+    general, alternate = f"{HOME}privacy", f"{HOME}{policy_path}"
     client, fake = client_with(monkeypatch, {
-        HOME: page(HOME, f'<a href="{faq}">Preguntas frecuentes de privacidad</a>'
+        HOME: page(HOME, f'<a href="{alternate}">{label}</a>'
                          f'<a href="{general}">Privacidad</a>'),
-        faq: page(faq, "<title>Preguntas frecuentes sobre privacidad</title>"),
+        alternate: page(alternate, f"<title>{label}</title>"),
         general: page(general, "<title>Política de privacidad</title>"
                       "<main><p>Example SpA es responsable del tratamiento.</p>"
                       "<p>Para ejercer derechos de privacidad escriba a "

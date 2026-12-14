@@ -53,11 +53,12 @@ en framework `0.13`. `0.14` prioriza documentos bajo rutas legales
 explícitas (como `/legal/privacy-policy` y `/legal/privacy`) frente
 a páginas comerciales ambiguas `/privacy`, y reconoce políticas
 generales en la raíz o con prefijos de idioma reconocibles (por ejemplo,
-`ru`, `tr`, `fil` y `pt-br`). Un segmento aislado de tres letras
-no se interpreta como idioma por su formato; `fil` es una excepción
-explícita. Los segmentos regionales o temáticos, como `us` y `faq`,
-no adquieren prioridad general por su sufijo o título. Es una heurística
-conservadora, no una prueba del contenido documental.
+`ru`, `tr`, `fil` y `pt-br`). La parte inicial debe ser un código de
+idioma de dos letras inscrito en IANA o `fil`, que ya se admitía.
+La forma del prefijo por sí sola no basta. Los segmentos regionales o
+temáticos, como `cl`, `us` y `faq`, no adquieren prioridad general por
+su sufijo o título. La regla no determina el idioma real de la página
+ni acredita que su contenido sea una política.
 Para un mismo hostname el rastreador y PRV-003 comparten elegibilidad y
 ranking. Entre candidatos de igual prioridad la URL resuelve el empate
 de forma estable: leer otra página no cambia la política elegida ni
