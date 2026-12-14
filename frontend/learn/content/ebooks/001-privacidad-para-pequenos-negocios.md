@@ -16,7 +16,7 @@ Los pequeños negocios tratan datos incluso cuando no utilizan esa expresión. U
 
 La Ley 21.719 moderniza el marco chileno de protección de datos personales y eleva la importancia de conocer y gobernar esos tratamientos. Este libro no intenta reemplazar su análisis ni convertir cada obligación en una lista universal. Su propósito es construir una base operacional: comprender la actividad real permite conversar mejor con asesoría jurídica, priorizar mejoras y evitar promesas que el negocio todavía no puede sostener.
 
-La reforma no debe entenderse como una invitación a actuar por temor. Es una oportunidad para que cada organización conozca mejor una parte de su operación que ya existe. **La Ley 21.719 entra en vigencia el 1 de diciembre de 2026.** Hasta entonces, la preparación más valiosa no consiste en acumular cláusulas, sino en hacer visibles los tratamientos, sus motivos y las personas responsables de ellos.
+La reforma no debe entenderse como una invitación a actuar por temor. Es una oportunidad para que cada organización conozca mejor una parte de su operación que ya existe. **Las principales modificaciones de la Ley 21.719 entrarán en vigencia el 15 de octubre de 2027.** Hasta entonces, la preparación más valiosa no consiste en acumular cláusulas, sino en hacer visibles los tratamientos, sus motivos y las personas responsables de ellos.
 
 En un negocio pequeño, una misma persona puede vender, responder consultas y administrar sistemas. Esa cercanía facilita comprender el recorrido de la información, pero también hace que muchas decisiones dependan de hábitos que nunca se documentaron. El objetivo no es burocratizar cada conversación. Es lograr que el negocio pueda explicar lo que hace y repetirlo de forma consistente, incluso cuando cambia el equipo.
 
@@ -144,7 +144,7 @@ La Ley 21.719 refuerza derechos y obligaciones en Chile, pero su aplicación con
 
 ## El contexto regulatorio chileno
 
-Chile cuenta con la Ley 19.628 sobre protección de la vida privada. La Ley 21.719 regula la protección y el tratamiento de datos personales, crea la Agencia de Protección de Datos Personales y modifica de manera sustantiva el marco existente. Su entrada en vigencia está fijada para el **1 de diciembre de 2026**.
+Chile cuenta con la Ley 19.628 sobre protección de la vida privada. La Ley 21.719 regula la protección y el tratamiento de datos personales, crea la Agencia de Protección de Datos Personales y modifica de manera sustantiva el marco existente. Sus principales modificaciones entrarán en vigencia el **15 de octubre de 2027**, conforme a la Ley 21.855.
 
 La preparación debe considerar esa transición sin confundir una fecha futura con ausencia de responsabilidades actuales. Los negocios ya toman decisiones sobre información y deben respetar el marco vigente. Al mismo tiempo, interpretar anticipadamente una disposición sin revisar su régimen transitorio, reglamentos, roles y circunstancias puede conducir a afirmaciones incorrectas.
 
@@ -229,6 +229,7 @@ El mejor punto de partida suele ser modesto: escoger un proceso real, identifica
 ## Fuentes y referencias
 
 - [Ley 21.719: regula la protección y el tratamiento de los datos personales y crea la Agencia de Protección de Datos Personales — Biblioteca del Congreso Nacional / LeyChile](https://www.bcn.cl/leychile/navegar?idNorma=1209272)
+- [Ley N.º 21.855 (Diario Oficial)](https://www.diariooficial.interior.gob.cl/publicaciones/2026/11/23/44606/01/2907953.pdf#page=1), publicada el 23 de noviembre de 2026.
 - [Ley 19.628 sobre protección de la vida privada — Biblioteca del Congreso Nacional / LeyChile](https://www.bcn.cl/leychile/navegar?idNorma=141599)
 
 Las versiones oficiales deben consultarse nuevamente al tomar decisiones, porque las normas pueden incorporar modificaciones, disposiciones transitorias y regulación complementaria.
