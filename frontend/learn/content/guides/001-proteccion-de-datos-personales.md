@@ -4,7 +4,7 @@ type: guide
 title: Protección de datos personales - Una guía para comenzar
 subtitle: Una introducción práctica para entender dónde aparecen los datos personales en una empresa, qué puede observarse públicamente y qué ocurre dentro de su operación.
 country: CL
-updated: 2026-08
+updated: 2026-12
 reading_time: 15-20
 ---
 
@@ -20,7 +20,7 @@ También puede existir información menos evidente: registros de compras, conver
 
 Todo ello puede formar parte del tratamiento de datos personales.
 
-En Chile, la Ley N.º 21.719 modifica la regulación sobre protección y tratamiento de datos personales. Sus principales disposiciones entrarán en vigencia el **1 de diciembre de 2026**.
+En Chile, la Ley N.º 21.719 modifica la regulación sobre protección y tratamiento de datos personales. Sus principales modificaciones entrarán en vigencia el **15 de octubre de 2027**, conforme a la [Ley N.º 21.855 (Diario Oficial)](https://www.diariooficial.interior.gob.cl/publicaciones/2026/11/23/44606/01/2907953.pdf#page=1).
 
 Cuando esta guía describe obligaciones introducidas por la reforma, se refiere al régimen que comenzará a aplicarse desde esa fecha.
 
