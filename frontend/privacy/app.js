@@ -20,6 +20,7 @@ const analyzedUrl = document.querySelector('#analyzed-url');
 const privacyScore = document.querySelector('#privacy-score');
 const scoreValue = document.querySelector('#score-value');
 const scoreStatus = document.querySelector('#score-status');
+const scoreCoverage = document.querySelector('#score-coverage');
 const diagnosticScope = document.querySelector('#diagnostic-scope');
 const diagnosticAreas = document.querySelector('#diagnostic-areas');
 const diagnosticControls = document.querySelector('#diagnostic-controls');
@@ -240,16 +241,6 @@ const renderAreasAndControls = (controls) => {
   });
 };
 
-const getHumanStatus = (score) => {
-  if (score >= 70) {
-    return 'Bien';
-  }
-  if (score >= 40) {
-    return 'Hay aspectos que puedes mejorar';
-  }
-  return 'Hay aspectos importantes por mejorar';
-};
-
 const renderPriorities = (priorities) => {
   diagnosticPriorities.replaceChildren();
   const visiblePriorities = (Array.isArray(priorities) ? priorities : [])
@@ -324,7 +315,11 @@ const renderCommercialOffer = (priorities) => {
 const renderDiagnostic = (diagnostic, websiteUrl) => {
   const score = diagnostic.score;
   const pagesAnalyzed = diagnostic.scope?.pages_analyzed;
-  const humanStatus = getHumanStatus(score);
+  const presentation = window.MininodePrivacyScorePresentation?.assess(diagnostic)
+    ?? { state: 'unverified', label: 'Cobertura no verificable' };
+  const { state, evaluated, applicable, sensitive } = presentation;
+  const canShowScore = state === 'complete' || state === 'partial';
+  const humanStatus = presentation.label || 'Evaluación limitada';
 
   analyzedUrl.textContent = websiteUrl;
   currentDiagnosticId = typeof diagnostic.diagnostic_id === 'string' ? diagnostic.diagnostic_id.trim() : '';
@@ -351,12 +346,21 @@ const renderDiagnostic = (diagnostic, websiteUrl) => {
   savedDiagnosticNote.hidden = !isSaved;
   savedStandaloneNote.hidden = !isSaved;
   activationNotice.hidden = true;
-  scoreValue.textContent = score;
+  privacyScore.hidden = !canShowScore;
+  scoreValue.textContent = canShowScore ? score : '';
   scoreStatus.textContent = humanStatus;
+  scoreCoverage.hidden = !Number.isInteger(evaluated) || !Number.isInteger(applicable);
+  const coverageNote = state === 'partial'
+    ? (sensitive ? ' El resultado es orientativo y su interpretación podría cambiar.' : ' El resultado es orientativo.')
+    : '';
+  scoreCoverage.textContent = scoreCoverage.hidden ? '' :
+    `${evaluated} de ${applicable} controles puntuables aplicables evaluados.${coverageNote}`;
   diagnosticScope.textContent = Number.isFinite(pagesAnalyzed)
     ? `${pagesAnalyzed} ${pagesAnalyzed === 1 ? 'página pública relevante analizada' : 'páginas públicas relevantes analizadas'}`
     : 'Muestra acotada de páginas públicas relevantes';
-  privacyScore.setAttribute('aria-label', `Privacy Score estimado: ${score} de 100. Estado: ${humanStatus}.`);
+  privacyScore.setAttribute('aria-label', canShowScore
+    ? `Privacy Score ${state === 'partial' ? 'orientativo' : 'estimado'}: ${score} de 100.`
+    : 'Privacy Score no disponible');
   renderAreasAndControls(diagnostic.controls);
   renderPriorities(diagnostic.priorities);
   renderCommercialOffer(diagnostic.priorities);

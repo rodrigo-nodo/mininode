@@ -233,6 +233,11 @@
   letter-spacing: -0.03em;
 }
 
+.privacy-score[hidden],
+#score-coverage[hidden] {
+  display: none;
+}
+
 .privacy-score {
   background: var(--privacy-primary-light);
   border: 1px solid #b9dadd;

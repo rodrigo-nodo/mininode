@@ -7,7 +7,9 @@ BACKEND_SRC = Path(__file__).resolve().parents[3] / "src"
 sys.path.insert(0, str(BACKEND_SRC))
 
 from mininode_api.domain_packs.privacy.evaluator import evaluate_control  # noqa: E402
-from mininode_api.domain_packs.privacy.evidence_adapter import adapt_evidence  # noqa: E402
+from mininode_api.domain_packs.privacy.evidence_adapter import (  # noqa: E402
+    _recipient_clauses, adapt_evidence, selected_policy_candidate_url,
+)
 from mininode_api.web_inspector.extractor import extract_page  # noqa: E402
 from mininode_api.web_inspector.models import (  # noqa: E402
     CheckboxEvidence, ContactEvidence, CookieEvidence, EvidenceContract,
@@ -397,11 +399,765 @@ def test_prv002_uninspected_policy_does_not_fake_inaccessibility():
     assert "policy_accessible" not in evidence
 
 
+def test_prv002_does_not_use_commercial_page_when_selected_legal_policy_is_blocked():
+    commercial = "https://example.com/privacy/"
+    selected = "https://example.com/legal/privacy/"
+    links = [
+        LinkEvidence(commercial, "Privacy Web", "https://example.com/"),
+        LinkEvidence(selected, "Política de privacidad", "https://example.com/"),
+    ]
+    commercial_page = PageEvidence(
+        commercial, 200, "Privacy Web", "text/html",
+        visible_text="Diagnóstico de privacidad para sitios web.",
+    )
+    adapted = adapt_evidence(contract(
+        links=links, pages=[commercial_page],
+        errors=[{"url": selected, "code": "robots_disallowed"}],
+    ))
+    assert adapted["PRV-003"]["source_urls"] == [selected]
+    assert adapted["PRV-002"]["policy_accessible"] is False
+    assert adapted["PRV-002"]["policy_content_relevant"] is False
+    assert evaluate_control("PRV-002", adapted["PRV-002"], {"PRV-001": "detected"})["result"] == "partial"
+
+
+def test_prv002_does_not_use_commercial_page_when_selected_policy_is_uninspected():
+    commercial = "https://example.com/privacy/"
+    selected = "https://example.com/legal/privacy/"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(commercial, "Privacy Web", "https://example.com/"),
+            LinkEvidence(selected, "Política de privacidad", "https://example.com/"),
+        ],
+        pages=[PageEvidence(commercial, 200, "Privacy Web", "text/html")],
+    ))
+    assert adapted["PRV-002"].get("technical_error") is True
+    assert "policy_accessible" not in adapted["PRV-002"]
+    assert evaluate_control("PRV-002", adapted["PRV-002"], {"PRV-001": "detected"})["result"] == "not_evaluable"
+
+
 def test_prv003_same_site_policy_is_own():
     link = LinkEvidence("https://example.com/privacy", "Privacidad", "https://example.com/")
     evidence = adapt_evidence(contract(links=[link]))["PRV-003"]
     assert evidence["policy_attribution"] == "own"
     assert evaluate_control("PRV-003", evidence)["result"] == "detected"
+
+
+def test_prv003_prefers_legal_policy_over_previous_privacy_product_link():
+    """A Privacy Web product card precedes the legal link in Mininode's home."""
+    product_url = "https://example.com/privacy/"
+    policy_url = "https://example.com/legal/privacy/"
+    links = [
+        LinkEvidence(product_url, "Privacy Web", "https://example.com/"),
+        LinkEvidence(policy_url, "Política de privacidad", "https://example.com/"),
+    ]
+    page = PageEvidence(
+        policy_url, 200, "Política de privacidad", "text/html",
+        visible_text="Versión 1.2. Example SpA es responsable. Para ejercer sus "
+                     "derechos sobre datos personales escriba a privacidad@example.com.",
+    )
+    adapted = adapt_evidence(contract(links=links, pages=[page]))
+    assert adapted["PRV-003"]["source_urls"] == [policy_url]
+    assert adapted["PRV-004"]["source_urls"] == [policy_url]
+    assert evaluate_control("PRV-004", adapted["PRV-004"], {"PRV-003": "detected"})["result"] == "detected"
+    assert evaluate_control("PRV-005", adapted["PRV-005"], {"PRV-003": "detected"})["result"] == "detected"
+    assert evaluate_control("PRV-006", adapted["PRV-006"], {"PRV-003": "detected"})["result"] == "detected"
+
+
+def test_policy_document_resolution_accepts_trailing_slash_alias():
+    link = LinkEvidence(
+        "https://example.com/legal/privacy/", "Política de privacidad",
+        "https://example.com/",
+    )
+    # PageEvidence uses the equivalent URL without a trailing slash.
+    page = PageEvidence(
+        "https://example.com/legal/privacy", 200, "Política de privacidad",
+        "text/html", visible_text="Versión 2.1",
+    )
+    adapted = adapt_evidence(contract(links=[link], pages=[page]))
+    assert adapted["PRV-003"]["source_urls"] == [link.url]
+    assert evaluate_control("PRV-004", adapted["PRV-004"], {"PRV-003": "detected"})["result"] == "detected"
+
+
+def test_policy_query_identity_keeps_commercial_and_legal_documents_distinct():
+    """B3: sanitized URLs collide, but only the selected query is inspected."""
+    commercial = "https://example.com/privacy/?view=a&token=private-a"
+    legal = "https://example.com/privacy/?view=z&token=private-z"
+    links = [
+        LinkEvidence(commercial, "Privacy Web", "https://example.com/"),
+        LinkEvidence(legal, "Política de privacidad", "https://example.com/"),
+    ]
+    pages = [
+        PageEvidence(commercial, 200, "Privacy Web", "text/html",
+                     visible_text="Compra un diagnóstico de Privacy Web."),
+        PageEvidence(legal, 200, "Política de privacidad", "text/html",
+                     visible_text="Versión 2.1. Example SpA es responsable del tratamiento."),
+    ]
+    adapted = adapt_evidence(contract(links=links, pages=pages))
+    # The user-visible source is scrubbed, not used for matching.
+    for code in ("PRV-003", "PRV-004", "PRV-005"):
+        assert adapted[code]["source_urls"] == ["https://example.com/privacy/"]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+    assert adapted["PRV-002"]["policy_content_relevant"] is True
+    assert evaluate_control("PRV-004", adapted["PRV-004"], {"PRV-003": "detected"})["result"] == "detected"
+    assert evaluate_control("PRV-005", adapted["PRV-005"], {"PRV-003": "detected"})["result"] == "detected"
+    # Raw query strings must never leak into result evidence or public URLs.
+    serialized = repr(adapted)
+    assert "token=private-a" not in serialized
+    assert "token=private-z" not in serialized
+    assert "_selected_policy_url" not in serialized
+
+
+def test_policy_query_identity_does_not_accept_commercial_page_if_legal_uninspected():
+    commercial = "https://example.com/privacy/?view=a"
+    legal = "https://example.com/privacy/?view=z"
+    links = [
+        LinkEvidence(commercial, "Privacy Web", "https://example.com/"),
+        LinkEvidence(legal, "Política de privacidad", "https://example.com/"),
+    ]
+    adapted = adapt_evidence(contract(
+        links=links,
+        pages=[PageEvidence(commercial, 200, "Privacy Web", "text/html")],
+    ))
+    assert adapted["PRV-003"]["source_urls"] == ["https://example.com/privacy/"]
+    assert adapted["PRV-002"]["technical_error"] is True
+    assert evaluate_control("PRV-002", adapted["PRV-002"], {"PRV-001": "detected"})["result"] == "not_evaluable"
+    for number in range(4, 15):
+        code = f"PRV-{number:03d}"
+        assert evaluate_control(code, adapted[code], {"PRV-003": "detected"})["result"] == "not_evaluable"
+
+
+def test_policy_query_identity_blocked_legal_does_not_borrow_commercial_success():
+    commercial = "https://example.com/privacy/?view=a"
+    legal = "https://example.com/privacy/?view=z"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(commercial, "Privacy Web", "https://example.com/"),
+            LinkEvidence(legal, "Política de privacidad", "https://example.com/"),
+        ],
+        pages=[PageEvidence(commercial, 200, "Privacy Web", "text/html")],
+        errors=[{"code": "robots_disallowed", "url": legal}],
+    ))
+    assert adapted["PRV-002"]["policy_accessible"] is False
+    assert evaluate_control("PRV-002", adapted["PRV-002"], {"PRV-001": "detected"})["result"] == "partial"
+
+
+def test_policy_tracking_parameters_match_normalized_inspected_document():
+    """B3 follow-up: selector strips utm_source before inspecting /privacy/?view=z."""
+    commercial = "https://example.com/privacy/?view=a"
+    legal_link = "https://example.com/privacy/?view=z&utm_source=footer"
+    legal_fetched = "https://example.com/privacy/?view=z"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(commercial, "Privacy Web", "https://example.com/"),
+            LinkEvidence(legal_link, "Política de privacidad", "https://example.com/"),
+        ],
+        pages=[
+            PageEvidence(commercial, 200, "Privacy Web", "text/html",
+                         visible_text="Servicio comercial"),
+            PageEvidence(legal_fetched, 200, "Política de privacidad", "text/html",
+                         requested_url=legal_fetched,
+                         visible_text="Versión 2.1. Example SpA es responsable del tratamiento."),
+        ],
+    ))
+    assert adapted["PRV-002"]["policy_accessible"] is True
+    assert adapted["PRV-002"]["policy_content_relevant"] is True
+    assert evaluate_control("PRV-004", adapted["PRV-004"], {"PRV-003": "detected"})["result"] == "detected"
+    assert evaluate_control("PRV-005", adapted["PRV-005"], {"PRV-003": "detected"})["result"] == "detected"
+    assert adapted["PRV-003"]["source_urls"] == ["https://example.com/privacy/"]
+    assert "utm_source" not in repr(adapted)
+    assert "_selected_policy_url" not in repr(adapted)
+
+
+def test_policy_tracking_parameters_do_not_allow_other_functional_query():
+    """An inspected view=a cannot replace selected view=z, even with utm_* stripped."""
+    commercial = "https://example.com/privacy/?view=a&utm_source=ads"
+    legal_link = "https://example.com/privacy/?view=z&utm_source=footer"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(commercial, "Privacy Web", "https://example.com/"),
+            LinkEvidence(legal_link, "Política de privacidad", "https://example.com/"),
+        ],
+        pages=[PageEvidence("https://example.com/privacy/?view=a", 200, "Privacy Web", "text/html")],
+    ))
+    assert adapted["PRV-002"].get("technical_error") is True
+    assert "policy_accessible" not in adapted["PRV-002"]
+    assert evaluate_control("PRV-004", adapted["PRV-004"], {"PRV-003": "detected"})["result"] == "not_evaluable"
+
+
+def test_prv004_recognizes_only_structural_policy_header_metadata():
+    url = "https://example.com/legal/privacy/"
+    link = LinkEvidence(url, "Política de privacidad", "https://example.com/")
+    cases = (
+        ("Política de privacidad Versión 1.2.", "Versión 1.2", "detected"),
+        ("Política de privacidad · Plataforma versión 8.2 · Información legal",
+         None, "not_detected"),
+        ("Plataforma versión 8.2 · Política de privacidad", None, "not_detected"),
+        ("Política de privacidad Información de datos personales. Sitio actualizado.",
+         None, "not_detected"),
+        ("Política de privacidad. Para iniciar sesión usamos Clerk versión 4.1.",
+         None, "not_detected"),
+        ("Política de privacidad. Usamos una aplicación versión 2.1.",
+         None, "not_detected"),
+        ("Política de privacidad versión 3.2: actualización del documento.",
+         None, "detected"),
+    )
+    for visible, reference, expected in cases:
+        adapted = adapt_evidence(contract(
+            links=[link],
+            pages=[PageEvidence(
+                url, 200, "Política de privacidad", "text/html",
+                visible_text=visible,
+                content_text=(
+                    "Política de privacidad · Plataforma versión 8.2 · Información legal"
+                    if "Plataforma versión 8.2" in visible
+                    else (
+                        visible if "Política de privacidad versión 3.2" in visible
+                        else "Esta política explica el tratamiento de datos personales."
+                    )
+                ),
+                policy_header_reference=reference,
+            )],
+        ))
+        result = evaluate_control("PRV-004", adapted["PRV-004"], {"PRV-003": "detected"})
+        assert result["result"] == expected, visible
+        if expected == "detected":
+            assert adapted["PRV-004"]["reference_type"] == "version"
+
+
+def test_prv004_header_metadata_is_structural_and_not_platform_version():
+    url = "https://example.com/legal/privacy/"
+    cases = [
+        (
+            '<header><p>Plataforma versión 8.2</p>'
+            '<a href="/legal/privacy/">Política de privacidad</a></header>'
+            '<main><header><h1>Política de privacidad</h1>'
+            '<p>Versión 1.2 · Última actualización: septiembre de 2026.</p>'
+            '</header><article><p>Tratamos datos personales.</p></article></main>',
+            "Versión 1.2 · Última actualización: septiembre de 2026.",
+        ),
+        (
+            '<main><header><h1>Política de privacidad · Plataforma versión 8.2'
+            ' · Información legal</h1></header>'
+            '<article><p>Tratamos datos personales.</p></article></main>',
+            None,
+        ),
+        (
+            '<main><header><h1>Política de privacidad</h1>'
+            '<p>Plataforma versión 8.2 · Información legal</p></header>'
+            '<article><p>Tratamos datos personales.</p></article></main>',
+            None,
+        ),
+        (
+            '<header><h1>Política de privacidad</h1><p>Versión 2.0</p></header>'
+            '<main><article><p>Tratamos datos personales.</p></article></main>',
+            None,
+        ),
+    ]
+    for html, expected in cases:
+        extracted = extract_page(html, url)
+        assert extracted.policy_header_reference == expected
+        assert "policy_header_reference" not in contract(
+            pages=[PageEvidence(
+                url, 200, "Política de privacidad", "text/html",
+                policy_header_reference=extracted.policy_header_reference,
+            )],
+        ).to_dict()["pages"][0]
+
+
+@pytest.mark.parametrize(
+    ("policy_body", "expected_channel", "expected_result"),
+    [
+        (
+            "<p>Las solicitudes relacionadas con el tratamiento de datos "
+            "personales o el ejercicio de derechos pueden enviarse a {email}.</p>",
+            "explicit", "detected",
+        ),
+        (
+            "<p>Política de privacidad. Contacto general: {email}.</p>",
+            "generic", "partial",
+        ),
+        (
+            "<section><h2>Ejercicio de derechos</h2>"
+            "<p>La persona puede consultar sus derechos y obtener más información.</p>"
+            "</section><section><h2>Contacto comercial</h2>"
+            "<p>Contacto general: {email}.</p></section>",
+            "generic", "partial",
+        ),
+        # Reviewer B1: sibling headings without punctuation must not merge.
+        (
+            "<section><h2>Ejercicio de derechos</h2></section>"
+            "<section><h2>Contacto comercial</h2>"
+            "<p>Contacto general: {email}</p></section>",
+            "generic", "partial",
+        ),
+        (
+            "<section><h2>Ejercicio de derechos</h2></section>"
+            "<section><h2>Contacto comercial</h2>"
+            "<p>{email}</p></section>",
+            "generic", "partial",
+        ),
+        # A channel directly beneath the rights heading in its own section
+        # remains explicit, even without a repeated rights phrase.
+        (
+            "<section><h2>Ejercicio de derechos</h2>"
+            "<p>{email}</p></section>",
+            "explicit", "detected",
+        ),
+    ],
+)
+@pytest.mark.parametrize("protected_markup", [False, True])
+def test_prv006_cloudflare_protected_channel_remains_locally_attributed(
+    policy_body, expected_channel, expected_result, protected_markup,
+):
+    url = "https://example.com/legal/privacy/"
+    encoded = "42212d2c36232136022f2b2c2b2c2d26276c2b2d"
+    protected = (
+        f'<a href="/cdn-cgi/l/email-protection#{encoded}">'
+        f'<span class="__cf_email__" data-cfemail="{encoded}">'
+        '[email&#160;protected]</span></a>'
+    )
+    html = (
+        '<html><main><h1>Política de privacidad</h1>'
+        + policy_body.format(email=protected if protected_markup else "contact@example.com")
+        + "</main></html>"
+    )
+    extracted = extract_page(html, url)
+    adapted = adapt_evidence(contract(
+        links=[LinkEvidence(url, "Política de privacidad", "https://example.com/")],
+        pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            visible_text=extracted.visible_text,
+            content_text=extracted.content_text,
+            rights_channel_blocks=extracted.rights_channel_blocks,
+        )],
+    ))
+    assert adapted["PRV-006"]["rights_channel"] == expected_channel
+    assert evaluate_control(
+        "PRV-006", adapted["PRV-006"], {"PRV-003": "detected"}
+    )["result"] == expected_result
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<p>Para ejercer derechos, escriba a '
+        '__MININODE_OBFUSCATED_EMAIL_CHANNEL__.</p>',
+        '<p>Para ejercer derechos, escriba a '
+        '[email&#160;protected].</p>',
+        '<p>Para ejercer derechos, escriba a '
+        '<span class="__cf_email__" data-cfemail="garbage">'
+        '[email&#160;protected]</span>.</p>',
+    ],
+)
+def test_prv006_rejects_html_without_verified_email_channel(markup):
+    url = "https://example.com/legal/privacy/"
+    content = '<main><section><h2>Ejercicio de derechos</h2>' + markup + "</section></main>"
+    extracted = extract_page(content, url)
+    link = LinkEvidence(url, "Política de privacidad", "https://example.com/")
+    adapted = adapt_evidence(contract(
+        links=[link],
+        pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            visible_text=extracted.visible_text,
+            content_text=extracted.content_text,
+            rights_channel_blocks=extracted.rights_channel_blocks,
+        )],
+    ))
+    assert adapted["PRV-006"]["rights_channel"] == "none"
+    assert evaluate_control(
+        "PRV-006", adapted["PRV-006"], {"PRV-003": "detected"}
+    )["result"] == "not_detected"
+    assert "rights_channel_blocks" not in contract(
+        pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            rights_channel_blocks=extracted.rights_channel_blocks,
+        )],
+    ).to_dict()["pages"][0]
+
+
+
+@pytest.mark.parametrize("protected_markup", [False, True])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "<section><h2>Ejercicio de derechos</h2>{email}</section>",
+        "<section><h2>Ejercicio de derechos</h2>"
+        "<table><tr><td>{email}</td></tr></table></section>",
+    ],
+)
+def test_prv006_standalone_mailto_and_cloudflare_channels_are_explicit(
+    protected_markup, layout,
+):
+    url = "https://example.com/legal/privacy/"
+    encoded = "42212d2c36232136022f2b2c2b2c2d26276c2b2d"
+    email = (
+        f'<a href="/cdn-cgi/l/email-protection#{encoded}">'
+        '[email&#160;protected]</a>'
+        if protected_markup else
+        '<a href="mailto:privacy@example.com">Contactar</a>'
+    )
+    extracted = extract_page(
+        '<main><h1>Política de privacidad</h1>'
+        + layout.format(email=email) + "</main>",
+        url,
+    )
+    adapted = adapt_evidence(contract(
+        links=[LinkEvidence(url, "Política de privacidad", "https://example.com/")],
+        pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            visible_text=extracted.visible_text,
+            content_text=extracted.content_text,
+            rights_channel_blocks=extracted.rights_channel_blocks,
+        )],
+    ))
+    assert adapted["PRV-006"]["rights_channel"] == "explicit"
+    assert evaluate_control(
+        "PRV-006", adapted["PRV-006"], {"PRV-003": "detected"}
+    )["result"] == "detected"
+
+
+@pytest.mark.parametrize("protected_markup", [False, True])
+@pytest.mark.parametrize("in_table", [False, True])
+def test_prv006_standalone_commercial_channel_does_not_inherit_rights_heading(
+    protected_markup, in_table,
+):
+    url = "https://example.com/legal/privacy/"
+    encoded = "42212d2c36232136022f2b2c2b2c2d26276c2b2d"
+    email = (
+        f'<a href="/cdn-cgi/l/email-protection#{encoded}">'
+        '[email&#160;protected]</a>'
+        if protected_markup else
+        '<a href="mailto:sales@example.com">ventas@example.com</a>'
+    )
+    if in_table:
+        email = "<table><tr><td>" + email + "</td></tr></table>"
+    extracted = extract_page(
+        "<main><h1>Política de privacidad</h1>"
+        "<section><h2>Ejercicio de derechos</h2></section>"
+        "<section><h2>Contacto comercial</h2>"
+        + email + "</section></main>",
+        url,
+    )
+    adapted = adapt_evidence(contract(
+        links=[LinkEvidence(url, "Política de privacidad", "https://example.com/")],
+        pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            visible_text=extracted.visible_text,
+            content_text=extracted.content_text,
+            rights_channel_blocks=extracted.rights_channel_blocks,
+        )],
+    ))
+    assert adapted["PRV-006"]["rights_channel"] == "generic"
+    assert evaluate_control(
+        "PRV-006", adapted["PRV-006"], {"PRV-003": "detected"}
+    )["result"] == "partial"
+
+
+@pytest.mark.parametrize("html_channel", [
+    '<a href="mailto:not-an-address">[email&#160;protected]</a>',
+    '<a href="/cdn-cgi/l/email-protection#not-hex">[email&#160;protected]</a>',
+    '<a>__MININODE_OBFUSCATED_EMAIL_CHANNEL__</a>',
+])
+def test_prv006_rejects_standalone_unverified_channels(html_channel):
+    url = "https://example.com/legal/privacy/"
+    extracted = extract_page(
+        "<main><section><h2>Ejercicio de derechos</h2>"
+        + html_channel + "</section></main>",
+        url,
+    )
+    adapted = adapt_evidence(contract(
+        links=[LinkEvidence(url, "Política de privacidad", "https://example.com/")],
+        pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            visible_text=extracted.visible_text,
+            content_text=extracted.content_text,
+            rights_channel_blocks=extracted.rights_channel_blocks,
+        )],
+    ))
+    assert adapted["PRV-006"]["rights_channel"] == "none"
+    assert evaluate_control(
+        "PRV-006", adapted["PRV-006"], {"PRV-003": "detected"}
+    )["result"] == "not_detected"
+
+
+def test_prv006_legacy_document_cannot_use_literal_internal_marker():
+    url = "https://example.com/legal/privacy/"
+    text = "Para ejercer derechos, escriba a __MININODE_OBFUSCATED_EMAIL_CHANNEL__."
+    link = LinkEvidence(url, "Política de privacidad", "https://example.com/")
+    adapted = adapt_evidence(contract(
+        links=[link], pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            visible_text=text, content_text=text,
+        )],
+    ))
+    assert adapted["PRV-006"]["rights_channel"] == "none"
+
+
+def test_prv006_rights_channel_association_does_not_cross_commercial_section():
+    url = "https://example.com/legal/privacy/"
+    link = LinkEvidence(url, "Política de privacidad", "https://example.com/")
+    cases = (
+        ("Ejercicio de derechos. Para solicitar acceso escriba a contacto@example.com.",
+         "detected"),
+        ("Para ejercer derechos sobre sus datos personales escriba a privacidad@example.com.",
+         "detected"),
+        ("Para ejercer los derechos previstos en la ley, escriba a privacidad@example.com.",
+         "detected"),
+        ("Para ejercer los derechos. Puede escribir a privacidad@example.com.",
+         "detected"),
+        ("Ejercicio de derechos. Se describen los derechos disponibles, sin establecer un canal. "
+         "Contacto comercial. Escríbenos a ventas@example.com.",
+         "partial"),
+        ("Política de privacidad. Contacto general: hola@example.com.", "partial"),
+        ("Política de privacidad Contacto general: hola@example.com", "partial"),
+        ("Privacy policy. General inquiries: hello@example.com.", "partial"),
+        ("Consultas relacionadas con privacidad: contacto@example.com.", "detected"),
+    )
+    for content, expected in cases:
+        adapted = adapt_evidence(contract(
+            links=[link],
+            pages=[PageEvidence(
+                url, 200, "Política de privacidad", "text/html",
+                visible_text=content, content_text=content,
+            )],
+        ))
+        result = evaluate_control("PRV-006", adapted["PRV-006"], {"PRV-003": "detected"})
+        assert result["result"] == expected, content
+
+
+def test_prv010_additive_separator_requires_new_independent_predicate():
+    assert _recipient_clauses(
+        "No usamos proveedores publicitarios y utilizamos proveedores de autenticación "
+        "que procesan datos personales."
+    ) == [
+        "No usamos proveedores publicitarios",
+        "utilizamos proveedores de autenticación que procesan datos personales.",
+    ]
+    for statement in (
+        "No usamos proveedores de publicidad y marketing que procesan datos personales.",
+        "Utilizamos proveedores de pago y servicios de hosting que procesan datos.",
+        "No compartimos datos con terceros y proveedores de pago.",
+    ):
+        assert _recipient_clauses(statement) == [statement]
+    assert _recipient_clauses(
+        "No compartimos datos con terceros y compartimos datos con proveedores de pago."
+    ) == [
+        "No compartimos datos con terceros",
+        "compartimos datos con proveedores de pago.",
+    ]
+    # B8: subject-verb order after an additive conjunction.
+    assert _recipient_clauses(
+        "No usamos proveedores publicitarios y nuestros proveedores de autenticación "
+        "procesan datos personales."
+    ) == [
+        "No usamos proveedores publicitarios",
+        "nuestros proveedores de autenticación procesan datos personales.",
+    ]
+    assert _recipient_clauses(
+        "No usamos proveedores publicitarios y nuestros proveedores de autenticación "
+        "no procesan datos personales."
+    ) == [
+        "No usamos proveedores publicitarios",
+        "nuestros proveedores de autenticación no procesan datos personales.",
+    ]
+    # B9: the structural parser runs on original text, before normalization;
+    # both accent spellings of the adverb must trigger the same split.
+    for adverb in ("además", "ademas", "también", "tambien"):
+        assert _recipient_clauses(
+            "No usamos proveedores publicitarios y " + adverb
+            + " nuestros proveedores de autenticación procesan datos personales."
+        ) == [
+            "No usamos proveedores publicitarios",
+            adverb + " nuestros proveedores de autenticación procesan datos personales.",
+        ]
+        assert _recipient_clauses(
+            "No usamos proveedores publicitarios y " + adverb
+            + " nuestros proveedores de autenticación no procesan datos personales."
+        ) == [
+            "No usamos proveedores publicitarios",
+            adverb + " nuestros proveedores de autenticación no procesan datos personales.",
+        ]
+    # Coordinated subjects without an independent preceding predicate are not
+    # separated simply because the second subject has a processing verb.
+    noun_list = (
+        "Nuestros proveedores publicitarios y nuestros proveedores de "
+        "autenticación procesan datos personales."
+    )
+    assert _recipient_clauses(noun_list) == [noun_list]
+    generic_list = "No usamos proveedores publicitarios y nuestros proveedores de autenticación."
+    assert _recipient_clauses(generic_list) == [generic_list]
+
+
+@pytest.mark.parametrize(
+    ("policy_text", "expected_evidence", "expected_result"),
+    [
+        # T01–T09: frozen PRV-010 acceptance matrix for clause-local polarity.
+        ("Utilizamos proveedores tecnológicos que procesan datos personales.",
+         "explicit", "detected"),
+        ("Operamos sin proveedores tecnológicos que procesan datos personales.",
+         "none", "not_detected"),
+        ("No utilizamos proveedores tecnológicos que procesan datos personales.",
+         "none", "not_detected"),
+        ("No utilizamos cookies, pero utilizamos proveedores tecnológicos que procesan datos personales.",
+         "explicit", "detected"),
+        ("Utilizamos proveedores tecnológicos que no tratan datos personales.",
+         "none", "not_detected"),
+        ("Sin embargo, utilizamos proveedores tecnológicos que procesan datos personales.",
+         "explicit", "detected"),
+        ("No usamos proveedores publicitarios, pero usamos proveedores de autenticación "
+         "que procesan datos personales.", "explicit", "detected"),
+        ("Nuestros proveedores ofrecen servicios tecnológicos.",
+         "none", "not_detected"),
+        ("No compartimos datos personales con terceros.",
+         "explicit_none", "detected"),
+        # B7: coordinated, *independent* statements introduced by y / and.
+        ("No usamos proveedores publicitarios y utilizamos proveedores de autenticación "
+         "que procesan datos personales.", "explicit", "detected"),
+        # B8: another independent assertion starts with an explicit subject.
+        ("No usamos proveedores publicitarios y nuestros proveedores de autenticación "
+         "procesan datos personales.", "explicit", "detected"),
+        # B9: adverbs before a new provider-subject declaration must work
+        # with/without Spanish diacritics, positive and negated.
+        ("No usamos proveedores publicitarios y además nuestros proveedores de autenticación "
+         "procesan datos personales.", "explicit", "detected"),
+        ("No usamos proveedores publicitarios y también nuestros proveedores de autenticación "
+         "procesan datos personales.", "explicit", "detected"),
+        ("No usamos proveedores publicitarios y ademas nuestros proveedores de autenticación "
+         "procesan datos personales.", "explicit", "detected"),
+        ("No usamos proveedores publicitarios y tambien nuestros proveedores de autenticación "
+         "procesan datos personales.", "explicit", "detected"),
+        ("No usamos proveedores publicitarios y además nuestros proveedores de autenticación "
+         "no procesan datos personales.", "none", "not_detected"),
+        ("No usamos proveedores publicitarios y también nuestros proveedores de autenticación "
+         "no procesan datos personales.", "none", "not_detected"),
+        ("No usamos proveedores publicitarios y nuestros proveedores de autenticación "
+         "no procesan datos personales.", "none", "not_detected"),
+        ("Nuestros proveedores publicitarios y nuestros proveedores de autenticación "
+         "procesan datos personales.", "explicit", "detected"),
+        ("No usamos proveedores publicitarios y nuestros proveedores de autenticación "
+         "ofrecen servicios.", "none", "not_detected"),
+        ("We do not use advertising providers and our authentication providers "
+         "process personal data.", "explicit", "detected"),
+        ("We do not use advertising providers and our authentication providers "
+         "do not process personal data.", "none", "not_detected"),
+        ("No usamos proveedores publicitarios y también utilizamos proveedores de autenticación "
+         "que procesan datos personales.", "explicit", "detected"),
+        ("No usamos proveedores publicitarios y sí utilizamos proveedores de autenticación "
+         "que procesan datos personales.", "explicit", "detected"),
+        ("No usamos proveedores publicitarios y no utilizamos proveedores de autenticación "
+         "que procesan datos personales.", "none", "not_detected"),
+        ("No usamos proveedores de publicidad y marketing que procesan datos personales.",
+         "none", "not_detected"),
+        ("Utilizamos proveedores de publicidad y marketing que procesan datos personales.",
+         "explicit", "detected"),
+        ("No compartimos datos con terceros y compartimos datos con proveedores de pago.",
+         "explicit", "detected"),
+        ("No compartimos datos con terceros y no compartimos datos con proveedores de pago.",
+         "explicit_none", "detected"),
+        ("No compartimos datos con terceros y proveedores de pago.",
+         "explicit_none", "detected"),
+        ("Compartimos datos con proveedores de pago y servicios de hosting.",
+         "explicit", "detected"),
+        ("We do not use advertising providers and we use technology providers "
+         "that process personal data.", "explicit", "detected"),
+        # Original approved behavior and the new B6 contrasts.
+        ("No compartimos datos con terceros, pero compartimos datos con proveedores de pago.",
+         "explicit", "detected"),
+        ("We do not use service providers that process personal data.",
+         "none", "not_detected"),
+        ("We do not use cookies, but we use technology providers that process personal data.",
+         "explicit", "detected"),
+        ("No utilizamos cookies; utilizamos proveedores tecnológicos que procesan datos personales.",
+         "explicit", "detected"),
+        ("No utilizamos cookies. Utilizamos proveedores tecnológicos que procesan datos personales.",
+         "explicit", "detected"),
+    ],
+)
+def test_prv010_clause_polarity_acceptance_matrix(
+    policy_text, expected_evidence, expected_result,
+):
+    url = "https://example.com/legal/privacy/"
+    link = LinkEvidence(url, "Política de privacidad", "https://example.com/")
+    adapted = adapt_evidence(contract(
+        links=[link],
+        pages=[PageEvidence(
+            url, 200, "Política de privacidad", "text/html",
+            content_text=policy_text,
+        )],
+    ))
+    result = evaluate_control("PRV-010", adapted["PRV-010"], {"PRV-003": "detected"})
+    assert adapted["PRV-010"]["data_recipients"] == expected_evidence, policy_text
+    assert result["result"] == expected_result, policy_text
+    assert adapted["PRV-010"]["source_urls"] == [url]
+
+
+def test_prv010_unrelated_negation_does_not_change_positive_provider_result():
+    url = "https://example.com/legal/privacy/"
+    link = LinkEvidence(url, "Política de privacidad", "https://example.com/")
+    positive = "Utilizamos proveedores tecnológicos que procesan datos personales."
+    for statement in (
+        positive,
+        "No utilizamos cookies, pero " + positive.lower(),
+        "No utilizamos cookies y " + positive.lower(),
+        "No utilizamos cookies; " + positive,
+        "No utilizamos cookies. " + positive,
+        positive + " No utilizamos cookies publicitarias.",
+    ):
+        adapted = adapt_evidence(contract(
+            links=[link],
+            pages=[PageEvidence(url, 200, "Política de privacidad", "text/html",
+                                content_text=statement)],
+        ))
+        assert adapted["PRV-010"]["data_recipients"] == "explicit", statement
+        assert evaluate_control(
+            "PRV-010", adapted["PRV-010"], {"PRV-003": "detected"}
+        )["result"] == "detected", statement
+
+
+def test_prv010_recognizes_processors_but_rejects_negated_handling():
+    url = "https://example.com/legal/privacy/"
+    link = LinkEvidence(url, "Política de privacidad", "https://example.com/")
+    cases = (
+        (
+            "Podemos utilizar proveedores tecnológicos para la autenticación e infraestructura. "
+            "Entre ellos se encuentran Clerk y Google. "
+            "Estos proveedores pueden tratar datos únicamente para prestar el servicio.",
+            "detected",
+        ),
+        ("Nuestros proveedores tecnológicos no tratan datos personales.", "not_detected"),
+        ("No utilizamos proveedores tecnológicos que procesan datos personales.",
+         "not_detected"),
+        ("Sin embargo, utilizamos proveedores tecnológicos que procesan datos personales.",
+         "detected"),
+        ("Sin duda, utilizamos proveedores tecnológicos que procesan datos personales.",
+         "detected"),
+        ("Sin perjuicio de ello, utilizamos proveedores tecnológicos que procesan datos personales.",
+         "detected"),
+        ("No contratamos proveedores de servicios que tratan información personal.",
+         "not_detected"),
+        ("We do not use service providers that process personal data.",
+         "not_detected"),
+        ("Estos proveedores pueden no tratar datos personales.", "not_detected"),
+        ("Los proveedores tecnológicos nunca almacenan datos personales.", "not_detected"),
+        ("Our service providers do not process personal data.", "not_detected"),
+        (
+            "Nuestros proveedores tecnológicos ofrecen servicios informáticos. "
+            "No vendemos datos personales.",
+            "not_detected",
+        ),
+    )
+    for content, expected in cases:
+        adapted = adapt_evidence(contract(
+            links=[link], pages=[PageEvidence(
+                url, 200, "Política de privacidad", "text/html",
+                visible_text=content,
+            )],
+        ))
+        result = evaluate_control(
+            "PRV-010", adapted["PRV-010"], {"PRV-003": "detected"}
+        )
+        assert result["result"] == expected, content
+
 
 
 def test_document_controls_ignore_emol_style_chrome_and_form_noise():
@@ -1650,3 +2406,300 @@ def test_prv102_technical_error_is_not_evaluable():
     evidence = {"form_transport": "insecure", "technical_error": True}
     result = evaluate_control("PRV-102", evidence, {"PRV-101": "detected"})
     assert result["result"] == "not_evaluable"
+
+
+def test_policy_selection_prioritizes_general_data_protection_over_long_us_topic_policy():
+    """PW-QA-01: same-host candidate ranking must agree with crawler planning."""
+    generic = "https://example.com/es/proteccion-de-datos/"
+    qualified = "https://example.com/es/politica-de-privacidad-y-consentimiento-de-exclusion-voluntaria-de-los-estados-unidos/"
+    policy = LinkEvidence(generic, "Protección de datos", "https://example.com/es/")
+    topic = LinkEvidence(
+        qualified, "Política de privacidad y consentimiento de exclusión voluntaria de los Estados Unidos",
+        "https://example.com/es/",
+    )
+    c = contract(links=[topic, policy], pages=[
+        PageEvidence(qualified, 200, "Política de privacidad de los Estados Unidos",
+                     "text/html", visible_text="Tratamiento de datos de USA."),
+        PageEvidence(generic, 200, "Protección de datos", "text/html",
+                     visible_text="Example SpA. Para ejercer derechos de privacidad contactar al responsable."),
+    ])
+    adapted = adapt_evidence(c)
+    assert adapted["PRV-003"]["source_urls"] == [generic]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+    assert adapted["PRV-002"]["policy_content_relevant"] is True
+    for code in ["PRV-004", "PRV-005", "PRV-006", "PRV-011", "PRV-013"]:
+        assert adapted[code]["source_urls"] == [generic]
+
+
+def test_prv003_ignores_news_policy_that_crawler_is_not_allowed_to_select():
+    homepage = "https://example.com/"
+    news = "https://example.com/news/privacy-policy"
+    legal = "https://example.com/privacy"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(news, "Privacy policy", homepage),
+            LinkEvidence(legal, "Privacy", homepage),
+        ],
+        pages=[
+            PageEvidence(news, 200, "Privacy policy", "text/html",
+                         visible_text="News article about privacy."),
+            PageEvidence(legal, 200, "Privacy policy", "text/html",
+                         visible_text="Example SpA. Para ejercer derechos de privacidad escriba a privacidad@example.com."),
+        ],
+    ))
+    assert adapted["PRV-003"]["source_urls"] == [legal]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+    assert adapted["PRV-002"]["policy_content_relevant"] is True
+    for code in ("PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert adapted[code]["source_urls"] == [legal]
+
+
+@pytest.mark.parametrize("section", ["news", "blog"])
+def test_excluded_but_visible_policy_is_not_mistaken_for_absent_policy(section):
+    url = f"https://example.com/{section}/privacy-policy"
+    adapted = adapt_evidence(contract(
+        links=[LinkEvidence(url, "Privacy policy", "https://example.com/")],
+        pages=[PageEvidence("https://example.com/", 200, "Home", "text/html")],
+    ))
+    assert adapted["PRV-001"]["policy_visible"] is True
+    assert evaluate_control("PRV-001", adapted["PRV-001"])["result"] == "detected"
+    assert adapted["PRV-002"]["policy_link_found"] is True
+    assert adapted["PRV-002"]["technical_error"] is True
+    assert evaluate_control("PRV-002", adapted["PRV-002"], {"PRV-001": "detected"})["result"] == "not_evaluable"
+    assert adapted["PRV-003"]["policy_attribution"] == "unknown"
+    assert adapted["PRV-003"]["technical_error"] is True
+    assert adapted["PRV-003"]["source_urls"] == [url]
+    assert evaluate_control("PRV-003", adapted["PRV-003"])["result"] == "not_evaluable"
+    for code in ("PRV-004", "PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        result = evaluate_control(code, adapted[code], {"PRV-003": "not_evaluable"})
+        assert result["result"] == "not_evaluable", code
+
+
+def test_excluded_own_policy_prevents_false_absence_with_provider_policy():
+    own = "https://example.com/blog/privacy-policy"
+    provider = "https://policies.google.com/privacy"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(provider, "Privacy policy", "https://example.com/"),
+            LinkEvidence(own, "Privacy policy", "https://example.com/"),
+        ],
+        pages=[PageEvidence("https://example.com/", 200, "Home", "text/html")],
+    ))
+    assert adapted["PRV-001"]["policy_visible"] is True
+    assert adapted["PRV-003"]["policy_attribution"] == "unknown"
+    assert evaluate_control("PRV-003", adapted["PRV-003"])["result"] == "not_evaluable"
+
+
+def test_prv003_prefers_general_privacy_policy_over_commercial_data_protection():
+    home = "https://example.com/"
+    legal = "https://example.com/privacy-policy"
+    commercial = "https://example.com/en/data-protection"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(commercial, "Privacy compliance services", home),
+            LinkEvidence(legal, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(commercial, 200, "Privacy compliance services", "text/html"),
+            PageEvidence(legal, 200, "Privacy policy", "text/html",
+                         visible_text="Example SpA. Política de privacidad y derechos del titular."),
+        ],
+    ))
+    assert adapted["PRV-003"]["source_urls"] == [legal]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+
+
+def test_prv003_prefers_general_privacy_over_us_privacy_with_generic_anchor():
+    home = "https://example.com/"
+    legal = "https://example.com/privacy"
+    regional = "https://example.com/us-privacy"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(regional, "Privacy policy", home),
+            LinkEvidence(legal, "Privacy", home),
+        ],
+        pages=[
+            PageEvidence(regional, 200, "US privacy policy", "text/html"),
+            PageEvidence(legal, 200, "Privacy policy", "text/html"),
+        ],
+    ))
+    assert adapted["PRV-003"]["source_urls"] == [legal]
+
+
+def test_prv003_prefers_root_policy_over_nested_regional_and_ambiguous_commercial():
+    home = "https://example.com/"
+    legal = "https://example.com/privacy-policy"
+    commercial = "https://example.com/en/data-protection"
+    regional = "https://example.com/california/privacy-policy"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(commercial, "Data Protection", home),
+            LinkEvidence(regional, "Privacy policy", home),
+            LinkEvidence(legal, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(commercial, 200, "Data Protection", "text/html"),
+            PageEvidence(regional, 200, "California Privacy Policy", "text/html"),
+            PageEvidence(legal, 200, "Privacy policy", "text/html"),
+        ],
+    ))
+    assert adapted["PRV-003"]["source_urls"] == [legal]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+
+
+def test_nested_legal_policy_selected_over_same_site_commercial_privacy():
+    home = "https://example.com/"
+    product = "https://example.com/privacy"
+    legal = "https://example.com/legal/privacy-policy"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(product, "Privacy", home),
+            LinkEvidence(legal, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(product, 200, "Privacy", "text/html",
+                         visible_text="Servicios de diagnóstico de privacidad."),
+            PageEvidence(legal, 200, "Privacy policy", "text/html",
+                         visible_text="Example SpA es responsable de datos personales. "
+                                      "Para ejercer derechos escriba a privacidad@example.com."),
+        ],
+    ))
+    assert adapted["PRV-003"]["source_urls"] == [legal]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+    assert adapted["PRV-002"]["policy_content_relevant"] is True
+    for code in ("PRV-004", "PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert adapted[code]["source_urls"] == [legal]
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://example.com:bad/privacy",
+    "https://example.com:65536/privacy",
+    "https://example.com:-1/privacy",
+    "https://[::1/privacy",
+])
+def test_malformed_policy_href_does_not_crash_or_become_policy_evidence(bad_url):
+    home = "https://example.com/"
+    adapted = adapt_evidence(contract(
+        links=[LinkEvidence(bad_url, "Privacy policy", home)],
+        pages=[PageEvidence(home, 200, "Home", "text/html")],
+    ))
+    assert adapted["PRV-001"]["policy_visible"] is False
+    assert adapted["PRV-002"]["policy_link_found"] is False
+    assert adapted["PRV-003"]["policy_attribution"] == "none"
+    assert evaluate_control("PRV-003", adapted["PRV-003"])["result"] == "not_detected"
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://example.com:bad/privacy",
+    "https://example.com:65536/privacy",
+    "https://[::1/privacy",
+])
+def test_malformed_policy_href_does_not_hide_valid_own_policy(bad_url):
+    home = "https://example.com/"
+    legal = "https://example.com/legal/privacy-policy"
+    adapted = adapt_evidence(contract(
+        links=[
+            LinkEvidence(bad_url, "Privacy policy", home),
+            LinkEvidence(legal, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Home", "text/html"),
+            PageEvidence(legal, 200, "Privacy policy", "text/html"),
+        ],
+    ))
+    assert adapted["PRV-001"]["policy_visible"] is True
+    assert adapted["PRV-003"]["source_urls"] == [legal]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+
+
+def test_explicit_excluded_policy_is_not_replaced_by_commercial_privacy_page():
+    home = "https://example.com/"
+    excluded = f"{home}blog/privacy-policy"
+    product = f"{home}privacy"
+    evidence = contract(
+        links=[
+            LinkEvidence(product, "Privacy", home),
+            LinkEvidence(excluded, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(product, 200, "Privacy", "text/html",
+                         visible_text="Privacy scanning services for businesses."),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-001"]["policy_visible"] is True
+    assert adapted["PRV-002"]["policy_link_found"] is True
+    assert adapted["PRV-002"]["technical_error"] is True
+    assert adapted["PRV-003"]["policy_attribution"] == "unknown"
+    assert adapted["PRV-003"]["source_urls"] == [excluded]
+    assert evaluate_control("PRV-003", adapted["PRV-003"])["result"] == "not_evaluable"
+    assert selected_policy_candidate_url(evidence) is None
+    for code in ("PRV-004", "PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert evaluate_control(
+            code, adapted[code], {"PRV-003": "not_evaluable"}
+        )["result"] == "not_evaluable"
+
+
+def test_explicit_excluded_policy_does_not_hide_inspected_substantive_general_policy():
+    home = "https://example.com/"
+    excluded = f"{home}news/privacy-policy"
+    general = f"{home}privacy"
+    evidence = contract(
+        links=[
+            LinkEvidence(excluded, "Privacy policy", home),
+            LinkEvidence(general, "Privacy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(general, 200, "Privacy", "text/html",
+                         visible_text="Tratamos datos personales. Somos el responsable "
+                                      "del tratamiento. Para ejercer derechos de los "
+                                      "titulares escriba a privacy@example.com."),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-003"]["policy_attribution"] == "own"
+    assert adapted["PRV-003"]["source_urls"] == [general]
+    assert adapted["PRV-002"]["policy_accessible"] is True
+    assert selected_policy_candidate_url(evidence) == general
+
+
+def test_explicit_excluded_policy_does_not_displace_another_inspectable_legal_document():
+    home = "https://example.com/"
+    excluded = f"{home}blog/privacy-policy"
+    general = f"{home}legal/privacy-policy"
+    evidence = contract(
+        links=[
+            LinkEvidence(excluded, "Privacy policy", home),
+            LinkEvidence(general, "Privacy policy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(general, 200, "Privacy policy", "text/html"),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-003"]["policy_attribution"] == "own"
+    assert adapted["PRV-003"]["source_urls"] == [general]
+    assert selected_policy_candidate_url(evidence) == general
+
+
+def test_excluded_unrelated_article_does_not_override_inspected_generic_policy():
+    home = "https://example.com/"
+    article = f"{home}blog/privacy-guidance"
+    general = f"{home}privacy"
+    evidence = contract(
+        links=[
+            LinkEvidence(article, "Privacy guidance", home),
+            LinkEvidence(general, "Privacy", home),
+        ],
+        pages=[
+            PageEvidence(home, 200, "Inicio", "text/html"),
+            PageEvidence(general, 200, "Privacy", "text/html",
+                         visible_text="Information about our privacy program."),
+        ],
+    )
+    adapted = adapt_evidence(evidence)
+    assert adapted["PRV-003"]["policy_attribution"] == "own"
+    assert adapted["PRV-003"]["source_urls"] == [general]

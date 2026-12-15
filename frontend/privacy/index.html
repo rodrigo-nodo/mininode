@@ -6,10 +6,11 @@
   <title>Privacy Web — Diagnóstico inicial de privacidad</title>
   <meta name="description" content="Conoce el nivel de preparación de tu sitio web frente a la protección de datos en menos de un minuto.">
   <link rel="stylesheet" href="../styles.css?v=297choices">
-  <link rel="stylesheet" href="styles.css?v=300savedrow">
+  <link rel="stylesheet" href="styles.css?v=pwqa01-main014">
   <script src="../assets/js/core-head.js?v=286account1" defer></script>
   <script src="../include.js?v=282c" defer></script>
-  <script src="app.js?v=pw03-pr4-review-fixes" defer></script>
+  <script src="score-presentation.js?v=pwqa01-policy014" defer></script>
+  <script src="app.js?v=pwqa01-main014" defer></script>
   <script src="framework-v0.6.js?v=5" defer></script>
 </head>
 <body>
@@ -49,9 +50,10 @@
         <div class="privacy-result__intro">
           <h2>Tu diagnóstico de privacidad</h2>
           <p class="privacy-result__status" id="score-status">—</p>
+          <p class="privacy-result__reviewed" id="score-coverage" hidden></p>
           <p class="privacy-result__reviewed">Revisamos 19 puntos de tu sitio en 5 áreas.</p>
         </div>
-        <div class="privacy-score" id="privacy-score" aria-label="Privacy Score">
+        <div class="privacy-score" id="privacy-score" aria-label="Privacy Score" hidden>
           <strong id="score-value">—</strong>
           <span>de 100</span>
         </div>
@@ -166,8 +168,8 @@
       </section>
 
       <div class="privacy-no-priorities privacy-help-offer" id="privacy-no-priorities" hidden>
-        <h3>Su sitio está bien preparado en los puntos revisados</h3>
-        <p>No identificamos mejoras prioritarias en este diagnóstico.</p>
+        <h3>Sin mejoras prioritarias detectadas</h3>
+        <p>Este resultado se limita a la evidencia que pudimos revisar.</p>
       </div>
 
       <div class="privacy-no-priorities privacy-help-offer" id="privacy-correction-unavailable" hidden>

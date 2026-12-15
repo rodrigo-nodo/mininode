@@ -47,7 +47,18 @@ de inspección cuando puedan alterar el resultado producido para un mismo sitio.
 rangos o la fórmula del score.
 Estas versiones se mantienen en `controls.json` y `scoring.json`, respectivamente;
 no se derivan del Git SHA. Solo se comparan diagnósticos con ambas versiones iguales.
-La versión vigente del framework es `0.11`; el scoring vigente es `0.3`.
+La versión del framework es `0.14`; el scoring se mantiene en `0.3`.
+El inspector prioriza la política general frente a enlaces comerciales o temáticos
+y usa el mismo documento para comprobar acceso y evaluar sus evidencias. Un enlace
+visible que no pudo inspeccionarse no se trata como documento evaluado. De
+`0.12` y `0.13` se conserva la vinculación entre la política seleccionada y los
+controles documentales, incluida la detección de un canal explícito de derechos.
+El transporte preserva la codificación original y la multiplicidad de las cabeceras
+HTTP sin cambiar la validación de destinos ni el presupuesto de inspección.
+No se comparan entre sí snapshots `0.11/0.3` y `0.14/0.3`.
+La pantalla no destaca el puntaje con evidencia limitada o cobertura no
+verificable; los resultados anteriores siguen disponibles en su detalle, sin
+recalcularlos ni presentarlos como equivalentes al framework actual.
 Framework `0.11` redefine PRV-201 como observación técnica contextual de cookies
 vistas mediante encabezados `Set-Cookie` en las respuestas HTTP inspeccionadas. La
 ausencia de un banner o texto de cookies no produce por sí misma un resultado adverso;
@@ -61,7 +72,7 @@ En PRV-103, el contacto general (`Escríbenos`, `Enviar mensaje` o equivalentes)
 
 ## Privacy Score — suficiencia y representatividad de la evidencia
 
-**Decisión de producto (04-11-2026, refinada el 10-11-2026; pendiente de implementación y QA):**
+**Decisión de producto (04-11-2026, refinada el 10-11-2026):**
 el Score calculado por el backend y la **suficiencia de evidencia para destacarlo en
 la interfaz** son asuntos diferentes. Se mantiene íntegro el scoring `0.3`:
 fórmula, pesos, resultados, contratos y snapshots existentes. Privacy Score es

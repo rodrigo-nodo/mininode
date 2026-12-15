@@ -67,6 +67,7 @@ const context = {
   FormData: class {},
   fetch: async () => { throw new Error('not used'); },
 };
+vm.runInNewContext(fs.readFileSync(`${__dirname}/score-presentation.js`, 'utf8'), context);
 vm.runInNewContext(`${source}
 globalThis.renderDiagnosticForTest = renderDiagnostic;
 globalThis.resetCommercialStateForTest = resetCommercialState;
@@ -77,7 +78,7 @@ const codes = [
   'PRV-001', 'PRV-002', 'PRV-003', 'PRV-004', 'PRV-005', 'PRV-006',
   'PRV-007', 'PRV-008', 'PRV-009', 'PRV-010', 'PRV-011', 'PRV-012',
   'PRV-013', 'PRV-014',
-  'PRV-101', 'PRV-104', 'PRV-201', 'PRV-301', 'PRV-501',
+  'PRV-101', 'PRV-102', 'PRV-103', 'PRV-104', 'PRV-201', 'PRV-301', 'PRV-501',
 ];
 const controls = codes.map((control_code, index) => ({
   control_code,
@@ -90,7 +91,11 @@ const baseDiagnostic = {
   diagnostic_id: 'DIAG-A',
   claim_token: 'test-claim-proof-kept-out-of-urls',
   score: 82,
-  coverage: 94,
+  framework_version: '0.14',
+  scoring_version: '0.3',
+  evaluated_controls: 15,
+  applicable_controls: 15,
+  coverage: 100,
   status: 'Preparación avanzada',
   controls,
   priorities: [{
@@ -108,6 +113,28 @@ const baseDiagnostic = {
 assert.equal(context.isValidDiagnosticResponseForTest(baseDiagnostic), true);
 assert.doesNotThrow(() => context.renderDiagnosticForTest(baseDiagnostic, 'https://example.com'));
 assert.equal(elements.get('score-value').textContent, 82);
+assert.equal(elements.get('privacy-score').hidden, false);
+assert.equal(elements.get('score-status').textContent, 'Preparación avanzada');
+assert.match(elements.get('score-coverage').textContent, /^15 de 15 /);
+const withMissing = (code) => ({
+  ...baseDiagnostic, evaluated_controls: 14, coverage: 93,
+  controls: controls.map((control) => control.control_code === code
+    ? { ...control, result: 'not_evaluable' } : control),
+});
+context.renderDiagnosticForTest(withMissing('PRV-012'), 'https://example.com');
+assert.equal(elements.get('privacy-score').hidden, false);
+assert.equal(elements.get('score-status').textContent, 'Evaluación parcial');
+assert.match(elements.get('score-coverage').textContent, /orientativo/);
+context.renderDiagnosticForTest(withMissing('PRV-003'), 'https://example.com');
+assert.equal(elements.get('privacy-score').hidden, true);
+assert.equal(elements.get('score-value').textContent, '');
+assert.equal(elements.get('score-status').textContent, 'Evaluación limitada');
+context.renderDiagnosticForTest({ ...baseDiagnostic, framework_version: '0.11' }, 'https://example.com');
+assert.equal(elements.get('privacy-score').hidden, true);
+assert.equal(elements.get('score-status').textContent, 'Cobertura no verificable');
+context.renderDiagnosticForTest(baseDiagnostic, 'https://example.com');
+assert.equal(elements.get('privacy-score').hidden, false);
+
 assert.equal(elements.get('diagnostic-areas').children.length, 5);
 const areaButtons = elements.get('diagnostic-areas').children.map((area) => area.children[0]);
 assert.equal(areaButtons.every((button) => button.tagName === 'BUTTON' && button.type === 'button'), true);
@@ -233,7 +260,8 @@ const makeSavedReviewHarness = (search, review) => {
       throw new Error(`Unexpected request: ${url}`);
     },
   };
-  vm.runInNewContext(`${source}\nglobalThis.runSavedReviewForTest = initializeAuthenticatedSite;`, sandbox);
+  vm.runInNewContext(fs.readFileSync(`${__dirname}/score-presentation.js`, 'utf8'), context);
+vm.runInNewContext(`${source}\nglobalThis.runSavedReviewForTest = initializeAuthenticatedSite;`, sandbox);
   return { nodes, sandbox, responses };
 };
 
