@@ -1,6 +1,4 @@
-import json
 import re
-import subprocess
 import unittest
 from pathlib import Path
 
@@ -18,7 +16,7 @@ CORE_AUTH = (FRONTEND_DIR / "assets" / "js" / "core-auth.js").read_text(encoding
 
 class PrivacyResultStaticTests(unittest.TestCase):
     def test_continuation_layout_uses_current_local_styles_and_equal_actions(self):
-        self.assertIn('href="styles.css?v=300savedrow"', HTML)
+        self.assertIn('href="styles.css?v=pwqa01-main014"', HTML)
         self.assertIn('class="btn privacy-secondary privacy-choice-button"', HTML)
         self.assertEqual(HTML.count('class="btn privacy-secondary privacy-choice-button"'), 4)
         self.assertIn("#privacy-correction-offer .privacy-next", CSS)
@@ -30,7 +28,7 @@ class PrivacyResultStaticTests(unittest.TestCase):
         self.assertIn('class="privacy-offer-details"', summary)
 
     def test_saved_review_copy_identifies_exact_analyzed_hostname(self):
-        self.assertIn('app.js?v=pw03-pr4-review-fixes', HTML)
+        self.assertIn('app.js?v=pwqa01-main014', HTML)
         self.assertIn('id="privacy-saved-note-description"', HTML)
         self.assertIn('id="privacy-saved-standalone-description"', HTML)
         self.assertNotIn('Este resultado ya está en tu espacio Mininode.', HTML)
@@ -195,38 +193,14 @@ class PrivacyResultStaticTests(unittest.TestCase):
 
         self.assertTrue((FRONTEND_DIR / "functions" / "api" / "[[path]].js").is_file())
 
-    def test_human_status_uses_backend_score_boundaries(self):
-        function = re.search(
-            r"const getHumanStatus = \(score\) => \{.*?\n\};",
-            APP,
-            re.DOTALL,
-        ).group()
-        boundaries = [0, 39, 40, 69, 70, 84, 85, 100]
-        script = f"{function}\nconsole.log(JSON.stringify({boundaries}.map(getHumanStatus)));"
-        result = subprocess.run(
-            ["node", "-e", script],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        self.assertEqual(json.loads(result.stdout), [
-            "Hay aspectos importantes por mejorar",
-            "Hay aspectos importantes por mejorar",
-            "Hay aspectos que puedes mejorar",
-            "Hay aspectos que puedes mejorar",
-            "Bien",
-            "Bien",
-            "Bien",
-            "Bien",
-        ])
-
-    def test_human_status_does_not_interpret_backend_status_text(self):
-        function = APP.split("const getHumanStatus", 1)[1].split("const renderPriorities", 1)[0]
-
-        self.assertNotIn("status", function)
-        self.assertNotIn("includes", function)
-        self.assertIn("getHumanStatus(score)", APP)
+    def test_status_depends_on_observed_coverage_not_backend_status_text(self):
+        renderer = APP.split("const renderDiagnostic", 1)[1].split("const isValidDiagnosticResponse", 1)[0]
+        self.assertNotIn("diagnostic.status", renderer)
+        self.assertIn("MininodePrivacyScorePresentation?.assess(diagnostic)", renderer)
+        self.assertIn("privacyScore.hidden = !canShowScore", renderer)
+        self.assertIn("scoreValue.textContent = canShowScore ? score : ''", renderer)
+        self.assertIn(".privacy-score[hidden]", CSS)
+        self.assertIn('id="score-coverage" hidden', HTML)
 
     def test_configures_the_complete_matrix_in_five_areas(self):
         config = APP.split("const privacyAreas = [", 1)[1].split("const resultLabels", 1)[0]

@@ -131,7 +131,10 @@ class PinnedHTTPTransport(httpx.BaseTransport):
             raise httpx.ConnectError(str(exc), request=request) from exc
         return httpx.Response(
             response.status,
-            headers=response.getheaders(),
+            # http.client decodes wire header bytes as Latin-1. Restore those bytes
+            # before passing them to HTTPX and preserve repeated header fields.
+            headers=[(name.encode("latin-1"), value.encode("latin-1"))
+                     for name, value in response.getheaders()],
             stream=_ResponseStream(response, connection, request),
             request=request,
         )

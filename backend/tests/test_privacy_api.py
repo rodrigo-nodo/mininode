@@ -123,6 +123,7 @@ def sequenced_diagnostic(monkeypatch, *results):
         ("PRV-002", "not_evaluable", {"privacy"}),
         ("PRV-003", "partial", {"privacy"}),
         ("PRV-003", "not_evaluable", {"privacy"}),
+        ("PRV-005", "not_evaluable", {"privacy"}),
         ("PRV-003", "not_detected", set()),
         ("PRV-301", "not_evaluable", {"contact"}),
         ("PRV-101", "not_evaluable", {"contact", "action"}),
@@ -268,10 +269,10 @@ def test_coverage_100_does_not_stop_real_privacy_gap(monkeypatch):
     assert fake.calls == [[HOME], [privacy]]
 
 
-def test_failed_privacy_candidate_is_replaced_and_consumes_attempt(monkeypatch, caplog):
+def test_blocked_selected_privacy_candidate_does_not_borrow_other_page_success(monkeypatch, caplog):
     first, second = f"{HOME}privacy-a", f"{HOME}privacy-b"
     client, fake = client_with(monkeypatch, {
-        HOME: page(HOME, f'<a href="{second}">Privacy B</a><a href="{first}">Privacy A</a>'),
+        HOME: page(HOME, f'<a href="{second}">Privacy B</a><a href="{first}">Política de privacidad</a>'),
         first: failed_page(first, "robots_disallowed"),
         second: page(second, "<title>Privacy policy</title>"),
     })
@@ -297,7 +298,9 @@ def test_failed_privacy_candidate_is_replaced_and_consumes_attempt(monkeypatch, 
         )
         for result in map(real_privacy_diagnostic, contracts)
     ]
-    assert outcomes == ["not_evaluable", "partial", "detected"]
+    # PRV-002 must never mark a selected, blocked policy as accessible merely
+    # because another privacy candidate was eventually inspected.
+    assert outcomes == ["not_evaluable", "partial", "partial"]
     assert contracts[1].inspection.errors[0]["code"] == "robots_disallowed"
     assert contracts[1].inspection.pages_analyzed == 1
     assert contracts[-1].inspection.pages_requested == 3
@@ -411,6 +414,380 @@ def test_maximum_is_five_attempts_including_failed_candidates(monkeypatch, caplo
     assert event["remaining_gap_categories"] == ["privacy"]
 
 
+def test_selected_legal_policy_is_fetched_before_four_earlier_privacy_candidates(monkeypatch):
+    """B1 regression: reserve the bounded page budget for the selected policy."""
+    legal = f"{HOME}legal/privacy/"
+    earlier = [f"{HOME}{letter}-privacy/" for letter in "abcd"]
+    links = "".join(
+        f'<a href="{url}">Privacy {i}</a>'
+        for i, url in enumerate(earlier)
+    ) + f'<a href="{legal}">Política de privacidad</a>'
+    policy_html = (
+        "<title>Política de privacidad</title>"
+        "<main><h1>Política de privacidad</h1>"
+        "<p>Versión 1.2. Example SpA es responsable del tratamiento.</p>"
+        "<p>Para ejercer derechos escriba a privacidad@example.com.</p></main>"
+    )
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, links),
+        legal: page(legal, policy_html),
+        **{url: page(url, "<title>Privacy Web</title>") for url in earlier},
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal]]
+    assert response.json()["scope"]["pages_requested"] == 2
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-002"]["result"] == "detected"
+    assert controls["PRV-004"]["result"] == "detected"
+    assert controls["PRV-005"]["result"] == "detected"
+
+
+def test_adaptive_crawler_prv003_and_document_controls_share_news_exclusion(monkeypatch):
+    """B2: an excluded news article cannot replace an inspected privacy policy."""
+    legal = f"{HOME}privacy"
+    news = f"{HOME}news/privacy-policy"
+    legal_html = (
+        "<title>Privacy policy</title><main><h1>Privacy policy</h1>"
+        "<p>Example SpA es responsable del tratamiento de datos personales.</p>"
+        "<p>Para ejercer derechos sobre sus datos personales escriba a "
+        "privacidad@example.com.</p></main>"
+    )
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, (
+            f'<a href="{news}">Privacy policy</a>'
+            f'<a href="{legal}">Privacy</a>'
+        )),
+        news: page(news, "<title>Privacy policy</title><p>News article.</p>"),
+        legal: page(legal, legal_html),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal]]
+    results = {item["control_code"]: item for item in response.json()["controls"]}
+    assert results["PRV-003"]["source_url"] == legal
+    assert results["PRV-002"]["result"] == "detected"
+    for code in ("PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert results[code].get("source_url") == legal
+
+
+def test_adaptive_prefers_general_policy_over_commercial_and_regional_candidates(monkeypatch):
+    legal = f"{HOME}privacy-policy"
+    commercial = f"{HOME}en/data-protection"
+    regional = f"{HOME}us-privacy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, (
+            f'<a href="{commercial}">Privacy compliance services</a>'
+            f'<a href="{regional}">Privacy policy</a>'
+            f'<a href="{legal}">Privacy policy</a>'
+        )),
+        commercial: page(commercial, "<title>Privacy services</title>"),
+        regional: page(regional, "<title>US privacy policy</title>"),
+        legal: page(legal, "<title>Privacy policy</title>"
+                    "<main><h1>Privacy policy</h1>"
+                    "<p>Example SpA es responsable del tratamiento.</p></main>"),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls[0:2] == [[HOME], [legal]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-002"]["result"] == "detected"
+
+
+@pytest.mark.parametrize("section", ["news", "blog"])
+def test_excluded_policy_link_is_observed_but_never_fetched_or_scored_as_absent(monkeypatch, section):
+    """R1: policy observation differs from crawler eligibility and document evidence."""
+    link = f"{HOME}{section}/privacy-policy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, f'<a href="{link}">Privacy policy</a>'),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME]]
+    assert response.json()["scope"]["pages_requested"] == 1
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-001"]["result"] == "detected"
+    assert controls["PRV-002"]["result"] == "not_evaluable"
+    assert controls["PRV-003"]["result"] == "not_evaluable"
+    assert controls["PRV-003"]["source_url"] == link
+    for code in ("PRV-004", "PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert controls[code]["result"] == "not_evaluable"
+
+
+def test_root_policy_selected_ahead_of_regional_and_ambiguous_commercial_pages(monkeypatch):
+    legal = f"{HOME}privacy-policy"
+    commercial = f"{HOME}en/data-protection"
+    regional = f"{HOME}california/privacy-policy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, (
+            f'<a href="{commercial}">Data Protection</a>'
+            f'<a href="{regional}">Privacy policy</a>'
+            f'<a href="{legal}">Privacy policy</a>'
+        )),
+        commercial: page(commercial, "<title>Data Protection</title>"),
+        regional: page(regional, "<title>California Privacy Policy</title>"),
+        legal: page(legal, "<title>Privacy policy</title>"
+                    "<main><h1>Privacy policy</h1>"
+                    "<p>Example SpA es responsable del tratamiento.</p></main>"),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls[:2] == [[HOME], [legal]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-002"]["result"] == "detected"
+
+
+@pytest.mark.parametrize(
+    ("policy_path", "label"),
+    [
+        ("faq/privacy-policy", "Preguntas frecuentes de privacidad"),
+        ("cl/legal/privacy-policy", "Privacidad para Chile"),
+    ],
+)
+def test_non_language_prefix_does_not_hide_the_rights_channel(monkeypatch, policy_path, label):
+    general, alternate = f"{HOME}privacy", f"{HOME}{policy_path}"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, f'<a href="{alternate}">{label}</a>'
+                         f'<a href="{general}">Privacidad</a>'),
+        alternate: page(alternate, f"<title>{label}</title>"),
+        general: page(general, "<title>Política de privacidad</title>"
+                      "<main><p>Example SpA es responsable del tratamiento.</p>"
+                      "<p>Para ejercer derechos de privacidad escriba a "
+                      "privacidad@example.com.</p></main>"),
+    })
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [general]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == general
+    assert controls["PRV-006"]["source_url"] == general
+    assert controls["PRV-006"]["result"] == "detected"
+
+
+def test_v3_legal_policy_beats_commercial_root_privacy_end_to_end(monkeypatch):
+    """B1: the legal directory beats the ambiguous commercial /privacy path."""
+    legal = f"{HOME}legal/privacy-policy"
+    product = f"{HOME}privacy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, (
+            f'<a href="{product}">Privacy</a>'
+            f'<a href="{legal}">Privacy policy</a>'
+        )),
+        product: page(product, "<title>Privacy</title>"
+                      "<p>Commercial privacy services.</p>"),
+        legal: page(legal, "<title>Privacy policy</title>"
+                    "<main><h1>Privacy policy</h1>"
+                    "<p>Example SpA es responsable del tratamiento.</p>"
+                    "<p>Para ejercer derechos de privacidad escriba a "
+                    "privacidad@example.com.</p></main>"),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-002"]["result"] == "detected"
+    for code in ("PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert controls[code].get("source_url") == legal
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://example.com:bad/privacy",
+    "https://example.com:65536/privacy",
+    "https://[::1/privacy",
+])
+def test_malformed_policy_link_does_not_interrupt_public_diagnostic(monkeypatch, bad_url):
+    """R2: malformed href is ignored, without a 500 or polluted policy evidence."""
+    legal = f"{HOME}legal/privacy-policy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, (
+            f'<a href="{bad_url}">Privacy policy</a>'
+            f'<a href="{legal}">Privacy policy</a>'
+        )),
+        legal: page(legal, "<title>Privacy policy</title>"
+                    "<main><h1>Privacy policy</h1>"
+                    "<p>Example SpA es responsable del tratamiento.</p></main>"),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-002"]["result"] == "detected"
+    assert bad_url not in response.text
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://example.com:bad/privacy",
+    "https://example.com:65536/privacy",
+    "https://[::1/privacy",
+])
+def test_only_malformed_policy_link_never_causes_server_error(monkeypatch, bad_url):
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, f'<a href="{bad_url}">Privacy policy</a>'),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-001"]["result"] == "not_detected"
+    assert controls["PRV-003"]["result"] == "not_detected"
+
+
+def test_blocked_selected_legal_policy_is_not_rescued_by_commercial_privacy_page(monkeypatch):
+    """B2 regression: PRV-002 relates exclusively to PRV-003's selected URL."""
+    legal = f"{HOME}legal/privacy/"
+    commercial = f"{HOME}privacy/"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME,
+                   f'<a href="{commercial}">Privacy Web</a>'
+                   f'<a href="{legal}">Política de privacidad</a>'),
+        legal: failed_page(legal, "robots_disallowed"),
+        commercial: page(commercial, "<title>Privacy Web</title>"),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal], [commercial]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-002"]["result"] == "partial"
+    assert controls["PRV-004"]["result"] == "not_evaluable"
+    assert response.json()["scope"]["pages_requested"] == 3
+
+
+def test_query_variant_policy_is_prioritized_and_evaluated_over_commercial_page(monkeypatch):
+    """B3: two same-path URLs with distinct functional query are different pages."""
+    commercial = f"{HOME}privacy/?view=a&token=private-a"
+    legal = f"{HOME}privacy/?view=z&token=private-z"
+    html = (
+        f'<a href="{commercial}">Privacy Web</a>'
+        f'<a href="{legal}">Política de privacidad</a>'
+    )
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, html),
+        commercial: page(commercial, "<title>Privacy Web</title><p>Servicio comercial</p>"),
+        legal: page(legal, "<title>Política de privacidad</title>"
+                           "<main><h1>Política de privacidad</h1>"
+                           "<p>Versión 2.1. Example SpA es responsable.</p></main>"),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-002"]["result"] == "detected"
+    assert controls["PRV-003"]["source_url"] == f"{HOME}privacy/"
+    assert controls["PRV-004"]["result"] == "detected"
+    assert controls["PRV-005"]["result"] == "detected"
+    assert response.json()["scope"]["pages_requested"] == 2
+    for secret in ("token=private-a", "token=private-z", "_selected_policy_url"):
+        assert secret not in response.text
+
+
+def test_query_variant_blocked_policy_is_not_rescued_by_commercial_page(monkeypatch):
+    """B3: failure of query Z must not be overwritten by 200 for query A."""
+    commercial = f"{HOME}privacy/?view=a"
+    legal = f"{HOME}privacy/?view=z"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(
+            HOME,
+            f'<a href="{commercial}">Privacy Web</a>'
+            f'<a href="{legal}">Política de privacidad</a>',
+        ),
+        legal: failed_page(legal, "robots_disallowed"),
+        commercial: page(commercial, "<title>Privacy Web</title>"),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal], [commercial]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-002"]["result"] == "partial"
+    assert controls["PRV-004"]["result"] == "not_evaluable"
+    assert controls["PRV-003"]["source_url"] == f"{HOME}privacy/"
+    assert response.json()["scope"]["pages_requested"] == 3
+
+
+def test_selected_policy_with_tracking_parameter_is_inspected_and_evaluated(monkeypatch):
+    """End-to-end offline: selected view=z&utm_source is fetched as view=z."""
+    commercial = f"{HOME}privacy/?view=a"
+    legal_link = f"{HOME}privacy/?view=z&utm_source=footer"
+    legal_fetched = f"{HOME}privacy/?view=z"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(
+            HOME,
+            f'<a href="{commercial}">Privacy Web</a>'
+            f'<a href="{legal_link}">Política de privacidad</a>',
+        ),
+        commercial: page(commercial, "<title>Privacy Web</title>"),
+        legal_fetched: page(
+            legal_fetched,
+            "<title>Política de privacidad</title><main><h1>Política de privacidad</h1>"
+            "<p>Versión 2.1. Example SpA es responsable del tratamiento.</p></main>",
+        ),
+    })
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal_fetched]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-002"]["result"] == "detected"
+    assert controls["PRV-004"]["result"] == "detected"
+    assert controls["PRV-005"]["result"] == "detected"
+    assert controls["PRV-003"]["source_url"] == f"{HOME}privacy/"
+    assert response.json()["scope"]["pages_requested"] == 2
+    assert "utm_source" not in response.text
+    assert "view=z" not in response.text
+    assert "_selected_policy_url" not in response.text
+
+
+def test_tracking_query_on_blocked_selected_policy_does_not_promote_commercial(monkeypatch):
+    """Failed selected view=z cannot borrow commercial view=a even with utm_*."""
+    commercial = f"{HOME}privacy/?view=a"
+    legal_link = f"{HOME}privacy/?view=z&utm_source=footer"
+    legal_fetched = f"{HOME}privacy/?view=z"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(
+            HOME,
+            f'<a href="{commercial}">Privacy Web</a>'
+            f'<a href="{legal_link}">Política de privacidad</a>',
+        ),
+        legal_fetched: failed_page(legal_fetched, "robots_disallowed"),
+        commercial: page(commercial, "<title>Privacy Web</title>"),
+    })
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal_fetched], [commercial]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-002"]["result"] == "partial"
+    assert controls["PRV-004"]["result"] == "not_evaluable"
+    assert "utm_source" not in response.text
+    assert "view=z" not in response.text
+
+
 def test_home_and_privacy_are_selected_without_refetching_home(monkeypatch):
     privacy = "https://example.com/privacidad"
     home_html = f'<a href="{privacy}">Política de privacidad</a>'
@@ -433,6 +810,64 @@ def test_home_and_privacy_are_selected_without_refetching_home(monkeypatch):
     }
     controls = {item["control_code"]: item for item in response.json()["controls"]}
     assert controls["PRV-002"]["result"] == "detected"
+
+
+@pytest.mark.parametrize("cloudflare_protected_emails", [False, True])
+def test_mininode_public_policy_content_is_used_for_document_controls(
+    monkeypatch, cloudflare_protected_emails,
+):
+    """Offline regression with both original and Cloudflare-transformed policy.
+
+    A commercial /privacy/ link precedes the footer policy. No site inspection.
+    """
+    site = "https://mininode.io/"
+    product = f"{site}privacy/"
+    legal = f"{site}legal/privacy/"
+    footer = f"{site}partials/footer.html"
+    policy_html = (
+        Path(__file__).resolve().parents[2]
+        / "frontend" / "legal" / "privacy" / "index.html"
+    ).read_text(encoding="utf-8")
+    if cloudflare_protected_emails:
+        # Cloudflare's Email Address Obfuscation rewrites <a href=mailto:>
+        # to an encoded marker visible only after client-side JS decoding.
+        # Diagnose the original bytes without decoding or network requests.
+        plain = '<a href="mailto:contact@mininode.io">contact@mininode.io</a>'
+        assert policy_html.count(plain) == 2
+        encoded = "42212d2c36232136022f2b2c2b2c2d26276c2b2d"
+        protected = (
+            f'<a href="/cdn-cgi/l/email-protection#{encoded}">'
+            f'<span class="__cf_email__" data-cfemail="{encoded}">'
+            '[email&#160;protected]</span></a>'
+        )
+        policy_html = policy_html.replace(plain, protected)
+        assert "mailto:contact@mininode.io" not in policy_html
+    client, fake = client_with(monkeypatch, {
+        site: page(site, '<a href="/privacy/">Privacy Web</a>'
+                         '<div data-include="partials/footer.html"></div>'),
+        footer: page(footer, '<a href="/legal/privacy/">Política de privacidad</a>'),
+        legal: page(legal, policy_html),
+        product: page(product, '<title>Privacy Web</title><p>Diagnóstico web</p>'),
+    })
+
+    response = client.post("/privacy/diagnose", json={"url": site})
+
+    assert response.status_code == 200
+    assert fake.calls == [[site], [footer], [legal]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    for code in ("PRV-001", "PRV-002", "PRV-003"):
+        assert controls[code]["result"] == "detected"
+    # Real legal content cannot collapse into "No pudimos revisarlo" solely
+    # because the product link appeared earlier in the home page.
+    for number in range(4, 15):
+        code = f"PRV-{number:03d}"
+        assert controls[code]["result"] != "not_evaluable", code
+    assert controls["PRV-004"]["result"] == "detected"
+    assert controls["PRV-005"]["result"] == "detected"
+    assert controls["PRV-006"]["result"] == "detected"
+    assert controls["PRV-010"]["result"] == "detected"
+    assert controls["PRV-008"]["source_url"] == legal
+    assert response.json()["coverage"] == 100
 
 
 def test_static_include_data_rel_links_are_selected_but_fragment_is_not_a_page(monkeypatch):
@@ -1013,3 +1448,87 @@ def test_cross_domain_requires_repeatable_https_and_stable_destination(
     # Do not save or score the ambiguous destination.
     assert fake.target_calls == ([source, destination] if inspected_final else [source])
     assert len(probes) == (1 if destinations[0].startswith("http:") else 2)
+
+
+@pytest.mark.parametrize("language", ["ru", "tr", "fil", "pt-br"])
+def test_language_prefix_legal_policy_wins_over_commercial_root_privacy(monkeypatch, language):
+    legal = f"{HOME}{language}/legal/privacy-policy"
+    product = f"{HOME}privacy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, (
+            f'<a href="{product}">Privacy</a>'
+            f'<a href="{legal}">Privacy policy</a>'
+        )),
+        legal: page(legal, "<title>Privacy policy</title>"
+                    "<main><h1>Privacy policy</h1>"
+                    "<p>Example SpA es responsable del tratamiento de datos personales."
+                    "</p></main>"),
+        product: page(product, "<title>Privacy</title>"
+                      "<p>Commercial privacy services.</p>"),
+    })
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [legal]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-003"]["result"] == "detected"
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-002"]["result"] == "detected"
+
+
+@pytest.mark.parametrize("bad_action", [
+    "https://[::1/privacy",
+    "https://example.com:bad/submit",
+    "https://example.com:65536/submit",
+])
+def test_malformed_form_action_does_not_abort_privacy_diagnostic(monkeypatch, bad_action):
+    legal = f"{HOME}legal/privacy-policy"
+    html = (
+        '<title>Inicio</title><main><form action="' + bad_action + '">'
+        '<input name="email" type="email" required>'
+        '<textarea name="message"></textarea>'
+        f'<a href="{legal}">Privacy policy</a>'
+        '</form></main>'
+    )
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, html),
+        legal: page(legal, "<title>Privacy policy</title><main>"
+                    "<h1>Privacy policy</h1>"
+                    "<p>Example SpA es responsable del tratamiento de datos "
+                    "personales.</p></main>"),
+    })
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+    assert response.status_code == 200
+    assert fake.calls[0] == [HOME]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-001"]["result"] == "detected"
+    assert controls["PRV-003"]["result"] == "detected"
+    assert controls["PRV-003"]["source_url"] == legal
+    assert controls["PRV-101"]["result"] == "detected"
+    assert controls["PRV-102"]["result"] == "not_evaluable"
+    assert bad_action not in response.text
+
+
+def test_excluded_explicit_policy_with_commercial_page_preserves_unknown_state(monkeypatch):
+    excluded = f"{HOME}blog/privacy-policy"
+    commercial = f"{HOME}privacy"
+    client, fake = client_with(monkeypatch, {
+        HOME: page(HOME, (
+            f'<a href="{commercial}">Privacy</a>'
+            f'<a href="{excluded}">Privacy policy</a>'
+        )),
+        commercial: page(commercial, "<title>Privacy</title>"
+                         "<main><h1>Privacy</h1>"
+                         "<p>Our commercial privacy assessment services.</p></main>"),
+    })
+    response = client.post("/privacy/diagnose", json={"url": HOME})
+    assert response.status_code == 200
+    assert fake.calls == [[HOME], [commercial]]
+    controls = {item["control_code"]: item for item in response.json()["controls"]}
+    assert controls["PRV-001"]["result"] == "detected"
+    assert controls["PRV-002"]["result"] == "not_evaluable"
+    assert controls["PRV-003"]["result"] == "not_evaluable"
+    assert controls["PRV-003"]["source_url"] == excluded
+    for code in ("PRV-004", "PRV-005", "PRV-006", "PRV-011", "PRV-013"):
+        assert controls[code]["result"] == "not_evaluable"
+    assert response.json()["score"] != 100 or response.json()["coverage"] < 100
+

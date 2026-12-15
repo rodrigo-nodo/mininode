@@ -92,7 +92,12 @@ def test_pinned_https_transport_preserves_tcp_ip_sni_certificate_name_and_host(m
         status = 200
 
         def getheaders(self):
-            return [("content-type", "text/html")]
+            return [
+                ("content-type", "text/html"),
+                ("content-disposition", 'inline; filename="résumé.html"'),
+                ("set-cookie", "first=1"),
+                ("set-cookie", "second=2"),
+            ]
 
         def read(self, size):
             return b""
@@ -119,7 +124,11 @@ def test_pinned_https_transport_preserves_tcp_ip_sni_certificate_name_and_host(m
     )
     ssl_context = FakeContext()
     response = PinnedHTTPTransport(ssl_context=ssl_context).handle_request(request)
-    response.close()
+    try:
+        assert response.headers["content-disposition"] == 'inline; filename="résumé.html"'
+        assert response.headers.get_list("set-cookie") == ["first=1", "second=2"]
+    finally:
+        response.close()
 
     normalized_headers = {key.lower(): value for key, value in sent_headers.items()}
     assert connected == [("93.184.216.34", 443)]

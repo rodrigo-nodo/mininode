@@ -7,6 +7,10 @@ import unicodedata
 from ipaddress import ip_address
 from urllib.parse import urlsplit, urlunsplit
 
+from mininode_api.web_inspector.fetcher import normalize_url
+from mininode_api.web_inspector.selector import (
+    candidate_identity, classify_page_candidates, policy_candidate_priority,
+)
 from mininode_api.web_inspector.models import (
     EvidenceContract, FormEvidence, LinkEvidence, PageEvidence,
 )
@@ -113,16 +117,112 @@ _POLICY_VERSION_PATTERN = re.compile(
     r"\b(?:politica de privacidad|privacy policy)\s+v\s*\d+(?:\.\d+)*\b",
     re.I,
 )
-_RIGHTS_CONTEXT_TERMS = (
-    "ejercer derechos", "ejercicio de derechos", "derechos de acceso",
-    "derechos arcop", "derechos arco", "solicitudes de privacidad",
-    "derechos", "privacidad", "proteccion de datos", "datos personales",
-    "privacy", "privacy request",
-    "data protection", "data subject rights",
+_NON_POLICY_VERSION_TERMS = re.compile(
+    r"\b(?:plataforma|platform|software|sistema|system|aplicacion|app|producto)\b"
 )
+_POLICY_VERSION_PREFIX = re.compile(
+    r"^(?:(?:esta|la|this|the)\s+)?"
+    r"(?:politica de privacidad|privacy policy|aviso de privacidad|"
+    r"politica de proteccion de datos)$"
+)
+# PRV-010 scopes negative/affirmative statements to distinct clauses.
+# Negating cookies does not negate the next statement about providers.
+_RECIPIENT_CLAUSE_SEPARATOR = re.compile(
+    r"(?:,\s*)?\b(?:pero|but|however|sin\s+embargo|no\s+obstante|"
+    r"en\s+cambio|whereas|mientras\s+que)\b\s*,?\s*",
+    re.I,
+)
+# Additive "y/and" starts a new clause only before a fresh, explicit
+# predicate about suppliers or data communication. Never split lists like
+# "proveedores de pago y hosting" or "publicidad y marketing".
+_RECIPIENT_INDEPENDENT_ADDITIVE_SEPARATOR = re.compile(
+    r"\s+\b(?:y|and)\b\s+"
+    r"(?=(?:(?:tambi[eé]n|adem[aá]s|s[ií]|nosotros|we|also|"
+    r"no|nunca|jam[aá]s|do|does|not)\s+){0,4}"
+    r"(?:(?:utilizamos|usamos|empleamos|contratamos|trabajamos|"
+    r"recurrimos|contamos|tenemos|use|uses|utilize|employ|engage|hire|"
+    r"work|have)\s+(?:(?:a|los|las|nuestros|our|any|the)\s+){0,2}"
+    r"(?:proveedores?|encargados?|(?:service\s+|technology\s+|"
+    r"authentication\s+)?providers?|processors?)\b"
+    r"|(?:compartimos|comunicamos|transferimos|revelamos|proporcionamos|"
+    r"share|shares|disclose|discloses|transfer|transfers|provide|"
+    r"provides)\s+(?:datos|informaci[oó]n|data|information|"
+    r"personal\s+data)\b))",
+    re.I,
+)
+# B8: an additional independent clause can start with an explicit subject
+# rather than an initial verb: "y nuestros proveedores ... procesan datos".
+# Require a determiner + provider subject + an actual processing predicate.
+# Never split noun lists such as "proveedores de pago y servicios de hosting".
+_RECIPIENT_INDEPENDENT_SUBJECT_SEPARATOR = re.compile(
+    r"\s+\b(?:y|and)\b\s+"
+    r"(?=(?:(?:tambi[eé]n|adem[aá]s|also)\s+)?"
+    r"(?:nuestros?|nuestras?|sus|los|las|estos?|estas?|our|their|the|these)\s+"
+    r"(?:proveedores?|encargados?|processors?|"
+    r"(?:(?:service|technology|authentication|advertising|payment)\s+)?providers?)\b"
+    r"(?:(?!\b(?:y|and|pero|but)\b)[^.!?;,]){0,100}?"
+    r"\b(?:tratar|procesar|almacenar|tratan|procesan|almacenan|"
+    r"treat|process|store|handle)\b"
+    r".{0,35}?\b(?:datos|data|informacion|information)\b)",
+    re.I,
+)
+# Only split a coordinated subject when an independent predicate precedes it.
+# A sequence of coordinated noun phrases is not two separate declarations.
+_RECIPIENT_PRECEDING_PREDICATE = re.compile(
+    r"\b(?:usamos|utilizamos|operamos|empleamos|contratamos|trabajamos|"
+    r"recurrimos|contamos|tenemos|procesan|tratan|almacenan|compartimos|"
+    r"comunicamos|transferimos|revelamos|proporcionamos|"
+    r"use|uses|utilize|employ|engage|hire|work|have|process|"
+    r"share|disclose|transfer|provide)\b",
+    re.I,
+)
+# These patterns link negation directly to the provider noun phrase. Avoid
+# broad character windows that can borrow a negative from unrelated subjects.
+_NEGATED_PROVIDER_USE = re.compile(
+    r"\b(?:sin|without)\s+(?:(?:ningun|ninguna|ninguno|any)\s+)?"
+    r"(?:proveedores?|encargados?|(?:service\s+|technology\s+)?providers?|processors?)\b"
+    r"|\b(?:no|nunca|jamas|not|never|do\s+not|does\s+not|"
+    r"don\s+t|doesn\s+t)\s+"
+    r"(?:utilizamos|usamos|empleamos|contratamos|trabajamos|"
+    r"recurrimos|contamos|tenemos|hay|existen|use|uses|utilize|"
+    r"employ|engage|hire|work|have)\s+(?:a\s+)?"
+    r"(?:(?:ningun|ninguna|ninguno|any)\s+)?"
+    r"(?:proveedores?|encargados?|(?:service\s+|technology\s+)?providers?|processors?)\b"
+)
+# The mere words "privacy" or "personal data" in a policy title do not
+# establish that a nearby generic email is a channel for rights requests.
+_RIGHTS_CONTEXT_TERMS = (
+    "ejercer derechos", "ejercer sus derechos", "ejercer los derechos",
+    "ejercicio de derechos",
+    "ejercicio de sus derechos", "derechos de acceso",
+    "derechos arcop", "derechos arco", "solicitud de derechos",
+    "solicitudes de privacidad", "consultas relacionadas con privacidad",
+    "consultas sobre privacidad", "consultas de privacidad",
+    "contacto de privacidad", "responsable de privacidad",
+    "delegado de proteccion de datos",
+    "solicitudes relacionadas con el tratamiento de datos personales",
+    "privacy request", "privacy requests", "privacy inquiries",
+    "data subject rights", "data subject requests",
+    "exercise your rights", "exercise privacy rights",
+)
+_PRECEDING_RIGHTS_REQUEST_TERMS = (
+    "ejercicio de derechos", "ejercer derechos", "ejercer los derechos",
+    "ejercicio de sus derechos",
+    "solicitudes de privacidad", "solicitud de derechos",
+    "solicitudes sobre datos personales", "privacy requests",
+    "data subject requests", "data subject rights",
+)
+# An explicitly general or commercial contact must not borrow rights-request
+# context from a previous sentence or HTML section heading.
+_GENERAL_CONTACT_CONTEXT_TERMS = (
+    "contacto general", "contacto comercial", "consultas comerciales",
+    "consultas generales", "general contact", "general inquiries",
+    "sales contact", "business inquiries",
+)
+# Generic instructions such as "escriba" or "contáctenos" do not
+# establish an observable channel without an address or concrete medium.
 _CONCRETE_CHANNEL_WORDS = (
-    "formulario de contacto", "direccion postal", "domicilio", "escriba",
-    "contacte", "contactenos",
+    "formulario de contacto", "direccion postal", "domicilio",
 )
 _EMAIL_PATTERN = re.compile(r"\b[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.I)
 _PHONE_PATTERN = re.compile(r"(?:\+?\d[\d ()-]{6,}\d)")
@@ -199,11 +299,22 @@ _GENERIC_RECIPIENT_TERMS = (
 _EXPLICIT_RECIPIENT_CATEGORIES = (
     "proveedores de servicios", "service providers", "encargados",
     "encargado del tratamiento", "procesadores", "processors",
-    "proveedores tecnologicos", "technology providers", "servicios de pago",
+    "proveedores tecnologicos", "technology providers",
+    "proveedores de autenticacion", "authentication providers", "servicios de pago",
     "payment services", "proveedores de pago", "payment providers", "hosting",
     "infraestructura", "infrastructure", "analitica", "analytics", "marketing",
     "entidades relacionadas", "related entities", "autoridades", "authorities",
     "socios comerciales", "business partners",
+)
+# Positive processing by identified providers is a recipient disclosure signal,
+# even without the literal verbs "share" or "transfer". A mere supplier
+# mention without data handling remains insufficient.
+_PROCESSOR_HANDLING_PATTERN = re.compile(
+    r"\b(?:proveedores?|encargados?|providers?|processors?)\b.{0,100}"
+    r"\b(?:(?:pueden|podran|podrian|may|can)\s+)?"
+    r"(?:tratar|procesar|almacenar|tratan|procesan|almacenan|treat|process|store|handle)\b"
+    r".{0,35}\b(?:datos|data|informacion|information)\b",
+    re.I,
 )
 _NEGATED_COMMUNICATION_PATTERN = re.compile(
     r"(?:^|\s)(?:(?:no|nunca|jamas)(?:\s+(?:los|las))?|do not|does not|"
@@ -303,7 +414,12 @@ def _contains_phrase(value: str, terms: tuple[str, ...] | set[str]) -> bool:
 
 
 def _normalized_url(value: str) -> str:
-    parts = urlsplit(value)
+    """Use fetcher/selector identity, then ignore non-root trailing slashes.
+
+    Functional query stays; tracking-only utm_* fields are removed exactly
+    as they are by Web Inspector before the request is sent.
+    """
+    parts = urlsplit(normalize_url(value))
     hostname = (parts.hostname or "").lower()
     port = parts.port
     default_port = (parts.scheme.lower() == "http" and port == 80) or (
@@ -413,6 +529,64 @@ def _privacy_match(link: LinkEvidence) -> tuple[bool, str]:
     return False, "low"
 
 
+def _safe_policy_identity(url: str) -> str | None:
+    """Normalize an untrusted link safely, preserving its functional query."""
+    try:
+        return candidate_identity(normalize_url(url))
+    except (TypeError, ValueError):
+        return None
+
+
+def _observed_policy_links(contract: EvidenceContract) -> list[tuple[LinkEvidence, str]]:
+    """Well-formed public policy links, independent of crawler eligibility.
+
+    A malformed href is not usable evidence of a reachable privacy policy.
+    In particular, a malformed port must never abort the whole diagnostic.
+    """
+    observed = []
+    for link in contract.links:
+        if _public_source_url(link.url) is None:
+            continue
+        try:
+            matched, confidence = _privacy_match(link)
+        except (TypeError, ValueError):
+            continue
+        if matched:
+            observed.append((link, confidence))
+    return observed
+
+
+def _policy_candidates(contract: EvidenceContract) -> list[tuple[LinkEvidence, str]]:
+    """Use the crawler's same-host policy eligibility; keep external links.
+
+    News/blog pages and excluded formats must not be selected by PRV-003 when
+    the adaptive crawler would deliberately refuse to inspect them.
+    """
+    raw = _observed_policy_links(contract)
+    home = contract.target.final_url or contract.target.requested_url
+    home_host = (urlsplit(home).hostname or "").lower()
+    same_host = [
+        link for link, _ in raw
+        if _same_site((urlsplit(link.url).hostname or "").lower(), home_host)
+    ]
+    eligible = {
+        candidate_identity(candidate.url)
+        for candidate in classify_page_candidates(home, same_host)
+        if candidate.category == "privacy"
+    }
+    selected = []
+    for link, confidence in raw:
+        if not _same_site((urlsplit(link.url).hostname or "").lower(), home_host):
+            # External policies retain PRV-003's attribution checks, even
+            # though the same-host crawler cannot add them to its page set.
+            selected.append((link, confidence))
+            continue
+        identity = _safe_policy_identity(link.url)
+        if identity is not None and identity in eligible:
+            selected.append((link, confidence))
+    return selected
+
+
 def _inspection_sufficient(contract: EvidenceContract) -> bool:
     return contract.target.final_url is not None and contract.inspection.pages_analyzed > 0
 
@@ -455,24 +629,46 @@ def _policy_attribution(contract: EvidenceContract, candidates: list[tuple[LinkE
     }
     target_host = (contract.target.domain or urlsplit(contract.target.requested_url).hostname or "").lower()
     organization_terms = _organization_terms(contract)
+
+    # A product link ("Privacy Web") can precede a genuine legal policy.
+    # Keep same-site selection stable across fetch attempts: a successful
+    # fetch of a different, equally ranked page is not evidence of access
+    # to the selected policy.
+    same_site_links = [
+        link for link, _ in candidates
+        if _same_site((urlsplit(link.url).hostname or "").lower(), target_host)
+    ]
+    if same_site_links:
+        def candidate_rank(link: LinkEvidence) -> tuple[int, str]:
+            return (
+                policy_candidate_priority(link.url, link.text),
+                _normalized_url(link.url),
+            )
+
+        selected = min(same_site_links, key=candidate_rank)
+        safe_url = _public_source_url(selected.url)
+        return {
+            "policy_attribution": "own",
+            "attribution_signals": ["same_site_hostname"],
+            "source_urls": [safe_url] if safe_url else [],
+            "_selected_policy_url": selected.url,
+            "confidence": "high",
+        }
     ambiguous = False
     uninspected = False
     third_party_urls: list[str] = []
     ambiguous_urls: list[str] = []
     uninspected_urls: list[str] = []
+    third_party_raw: list[str] = []
+    ambiguous_raw: list[str] = []
+    uninspected_raw: list[str] = []
     for link, _ in candidates:
         hostname = (urlsplit(link.url).hostname or "").lower()
         safe_url = _public_source_url(link.url)
-        if _same_site(hostname, target_host):
-            return {
-                "policy_attribution": "own",
-                "attribution_signals": ["same_site_hostname"],
-                "source_urls": [safe_url] if safe_url else [],
-                "confidence": "high",
-            }
         if _known_general_provider_policy(link.url):
             if safe_url:
                 third_party_urls.append(safe_url)
+                third_party_raw.append(link.url)
             continue
 
         page = pages.get(_normalized_url(link.url))
@@ -480,6 +676,7 @@ def _policy_attribution(contract: EvidenceContract, candidates: list[tuple[LinkE
             uninspected = True
             if safe_url:
                 uninspected_urls.append(safe_url)
+                uninspected_raw.append(link.url)
             continue
         document = _normalize(f"{page.title or ''} {page.visible_text or ''}")
         attributed = any(
@@ -492,17 +689,28 @@ def _policy_attribution(contract: EvidenceContract, candidates: list[tuple[LinkE
                 "policy_attribution": "own",
                 "attribution_signals": ["external_document_names_organization", "privacy_document"],
                 "source_urls": [safe_url] if safe_url else [],
+                "_selected_policy_url": link.url,
                 "confidence": "high",
             }
         ambiguous = True
         if safe_url:
             ambiguous_urls.append(safe_url)
+            ambiguous_raw.append(link.url)
+
+    # Keep exact candidate identity private even when several URLs share the
+    # same sanitized public source. Match full functional query internally.
+    def selected_raw(raw_urls: list[str]) -> str | None:
+        return (
+            min(raw_urls, key=lambda url: (_public_source_url(url) or "", _normalized_url(url)))
+            if raw_urls else None
+        )
 
     if third_party_urls and not ambiguous and not uninspected:
         return {
             "policy_attribution": "third_party",
             "attribution_signals": ["known_provider_general_policy"],
             "source_urls": sorted(set(third_party_urls)),
+            "_selected_policy_url": selected_raw(third_party_raw),
             "confidence": "high",
         }
     if ambiguous:
@@ -510,15 +718,148 @@ def _policy_attribution(contract: EvidenceContract, candidates: list[tuple[LinkE
             "policy_attribution": "ambiguous",
             "attribution_signals": ["external_document_without_clear_attribution"],
             "source_urls": sorted(set(ambiguous_urls)),
+            "_selected_policy_url": selected_raw(ambiguous_raw),
             "confidence": "medium",
         }
     return {
         "policy_attribution": "unknown",
         "attribution_signals": ["external_policy_not_inspected"],
         "source_urls": sorted(set(uninspected_urls)),
+        "_selected_policy_url": selected_raw(uninspected_raw),
         "technical_error": True,
         "confidence": "low",
     }
+
+
+def _explicit_policy_document_link(link: LinkEvidence) -> bool:
+    """Strong *link* signal, not proof of the linked document's content."""
+    leaf = urlsplit(link.url).path.rstrip("/").rsplit("/", 1)[-1].lower()
+    return leaf in {
+        "privacy-policy", "privacy-notice", "politica-de-privacidad",
+        "politica-de-proteccion-de-datos", "aviso-de-privacidad",
+        "proteccion-de-datos", "data-protection",
+    }
+
+
+def _substantive_policy_disclosure(page: PageEvidence | None) -> bool:
+    """Avoid calling a marketing page a policy based on 'Privacy' alone."""
+    if page is None:
+        return False
+    body = _normalize(page.content_text or page.visible_text or "")
+    data_subject = _contains_phrase(body, (
+        "datos personales", "personal data", "personal information",
+        "informacion personal", "informacion de caracter personal",
+    ))
+    legal_context = _contains_phrase(body, (
+        "responsable del tratamiento", "derechos de los titulares",
+        "ejercer sus derechos", "ejercer derechos",
+        "data controller", "data subject rights", "exercise your rights",
+        "retencion de datos", "data retention",
+    ))
+    # An explicit channel for exercising privacy rights is itself strong
+    # evidence of a policy document, even when a short text sample does not
+    # separately repeat "personal data". Never accept a bare "Privacy" title.
+    rights_disclosure = _contains_phrase(body, (
+        "ejercer derechos de privacidad", "ejercer sus derechos de privacidad",
+        "ejercer derechos de los titulares", "ejercicio de derechos de privacidad",
+        "exercise your privacy rights", "exercise your data protection rights",
+    ))
+    return rights_disclosure or (data_subject and legal_context)
+
+
+def _resolved_policy_attribution(
+    contract: EvidenceContract,
+    observed: list[tuple[LinkEvidence, str]],
+    candidates: list[tuple[LinkEvidence, str]],
+) -> dict:
+    """Respect the crawler limit without treating excluded policies as absent.
+
+    An explicit observed /blog/privacy-policy is not readable under current
+    crawling rules. It must not be silently replaced with an unverified
+    generic /privacy product page. A proven general policy still wins.
+    """
+    attribution = _policy_attribution(contract, candidates)
+    home = contract.target.final_url or contract.target.requested_url
+    home_host = (urlsplit(home).hostname or "").lower()
+    selectable = {
+        identity
+        for link, _ in candidates
+        if _same_site((urlsplit(link.url).hostname or "").lower(), home_host)
+        for identity in [_safe_policy_identity(link.url)]
+        if identity is not None
+    }
+    excluded = [
+        link for link, _ in observed
+        if _same_site((urlsplit(link.url).hostname or "").lower(), home_host)
+        for identity in [_safe_policy_identity(link.url)]
+        if identity is not None and identity not in selectable
+    ]
+    if not excluded:
+        return attribution
+
+    status = attribution.get("policy_attribution")
+    unresolved = status in {"none", "third_party"}
+    if status == "own":
+        selected_url = attribution.get("_selected_policy_url")
+        selected_link = next(
+            (
+                link for link, _ in candidates
+                if _safe_policy_identity(link.url) == _safe_policy_identity(selected_url)
+            ),
+            None,
+        )
+        weak_candidate = selected_link is not None and (
+            policy_candidate_priority(selected_link.url, selected_link.text) >= 2
+        )
+        explicit_excluded = any(_explicit_policy_document_link(link) for link in excluded)
+        inspected_document = _substantive_policy_disclosure(
+            _selected_policy_page(contract, selected_url)
+        )
+        unresolved = bool(weak_candidate and explicit_excluded and not inspected_document)
+
+    if not unresolved:
+        return attribution
+    public_sources = sorted({
+        source for link in excluded
+        if (source := _public_source_url(link.url))
+    })
+    return {
+        "policy_attribution": "unknown",
+        "attribution_signals": ["observed_policy_not_inspectable"],
+        "source_urls": public_sources,
+        "technical_error": True,
+        "confidence": "low",
+    }
+
+
+def selected_policy_candidate_url(contract: EvidenceContract) -> str | None:
+    """Return the candidate chosen by the same policy used for PRV-003."""
+    observed = _observed_policy_links(contract)
+    candidates = _policy_candidates(contract)
+    return _resolved_policy_attribution(contract, observed, candidates).get(
+        "_selected_policy_url"
+    )
+
+
+def _selected_policy_page(contract: EvidenceContract, selected_url: str | None) -> PageEvidence | None:
+    """Resolve the exact functional URL, including query and requested redirects.
+
+    A different query may contain a different document even on the same path.
+    Public source_urls omit queries and must never be used to match pages.
+    """
+    if not selected_url:
+        return None
+    identity = _normalized_url(selected_url)
+    return next(
+        (
+            page for page in contract.pages
+            if any(
+                observed and _normalized_url(observed) == identity
+                for observed in (page.url, page.requested_url)
+            )
+        ),
+        None,
+    )
 
 
 def _policy_document_text(page: PageEvidence) -> str:
@@ -539,17 +880,7 @@ def _responsible_identification(contract: EvidenceContract, attribution: dict) -
         return {"responsible_identification": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page
-            for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -586,6 +917,28 @@ def _responsible_identification(contract: EvidenceContract, attribution: dict) -
     }
 
 
+def _has_policy_version(text: str) -> bool:
+    """Accept a policy's own version declaration, not embedded software versions.
+
+    A standalone "Versión N" in the selected policy is valid; if that version
+    appears inside a sentence, it must be directly attached to the policy's
+    name. Generic mentions like "usamos Clerk versión 4.1" are not sufficient.
+    """
+    for segment in re.split(r"(?<=[.!?;])\s+|[\n\r]+", text):
+        normalized = _normalize(segment)
+        for match in _POLICY_VERSION_PATTERN.finditer(normalized):
+            prefix = normalized[:match.start()].strip()
+            if prefix and not _POLICY_VERSION_PREFIX.fullmatch(prefix):
+                continue
+            nearby = normalized[
+                max(0, match.start() - 50): min(len(normalized), match.end() + 50)
+            ]
+            if _NON_POLICY_VERSION_TERMS.search(nearby):
+                continue
+            return True
+    return False
+
+
 def _policy_date_or_version(contract: EvidenceContract, attribution: dict) -> dict:
     """Classify dating/version signals only in PRV-003's selected policy."""
 
@@ -598,16 +951,7 @@ def _policy_date_or_version(contract: EvidenceContract, attribution: dict) -> di
         return {"policy_document_reference": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -617,7 +961,22 @@ def _policy_date_or_version(contract: EvidenceContract, attribution: dict) -> di
 
     raw_document = f"{selected_page.title or ''}\n{_policy_document_text(selected_page)}"
     document = _normalize(raw_document)
-    if _POLICY_VERSION_PATTERN.search(document):
+    # The document extractor supplies only explicit metadata from the policy's
+    # own HTML header. Generic platform versions and navigation labels never
+    # contribute a date/version to this selected document.
+    header_reference = _normalize(selected_page.policy_header_reference or "")
+    has_header_version = _has_policy_version(header_reference)
+    has_header_date = bool(
+        _POLICY_DATE_PATTERN.search(header_reference)
+        and _contains_phrase(header_reference, _POLICY_DATE_CONTEXT_TERMS)
+    )
+    if has_header_version or has_header_date:
+        return {
+            **evidence, "policy_document_reference": "dated",
+            "reference_type": "version" if has_header_version else "date",
+            "confidence": "high",
+        }
+    if _has_policy_version(raw_document):
         return {
             **evidence, "policy_document_reference": "dated",
             "reference_type": "version", "confidence": "high",
@@ -656,16 +1015,7 @@ def _rights_channel(contract: EvidenceContract, attribution: dict) -> dict:
         return {"rights_channel": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -673,32 +1023,74 @@ def _rights_channel(contract: EvidenceContract, attribution: dict) -> dict:
             "confidence": "low",
         }
 
-    raw_document = _policy_document_text(selected_page)
-    segments = [
-        segment
-        for segment in re.split(r"(?<=[.!?;])\s+|[\n\r]+", raw_document)
-        if segment.strip()
-    ]
-
-    def has_channel(value: str) -> bool:
+    def has_channel(value: str, cf_protected_email: bool = False) -> bool:
         return bool(
             _EMAIL_PATTERN.search(value)
+            or cf_protected_email
             or _PHONE_PATTERN.search(value)
             or _contains_phrase(value, _CONCRETE_CHANNEL_WORDS)
         )
 
-    channel_segments = [
-        f"{segments[index - 1]} {segment}" if index else segment
-        for index, segment in enumerate(segments)
-        if has_channel(segment)
-    ]
-    explicit = any(
-        _contains_phrase(segment, _RIGHTS_CONTEXT_TERMS)
-        for segment in channel_segments
-    )
+    # For inspected HTML, use extractor-verified email presence and genuine
+    # document block/section boundaries. Raw text cannot manufacture a flag.
+    blocks = selected_page.rights_channel_blocks
+    if blocks is not None:
+        classified: list[str] = []
+        for index, (text, cf_email, group) in enumerate(blocks):
+            if not has_channel(text, cf_email):
+                continue
+            # A declared general/commercial contact cannot inherit rights
+            # context from preceding headings or sentences.
+            if _contains_phrase(text, _GENERAL_CONTACT_CONTEXT_TERMS):
+                classified.append("generic")
+                continue
+            same_section_request = (
+                index > 0
+                and blocks[index - 1][2] == group
+                and _contains_phrase(
+                    blocks[index - 1][0], _PRECEDING_RIGHTS_REQUEST_TERMS
+                )
+            )
+            if _contains_phrase(text, _RIGHTS_CONTEXT_TERMS) or same_section_request:
+                classified.append("explicit")
+            else:
+                classified.append("generic")
+        explicit = "explicit" in classified
+        channel_segments_found = bool(classified)
+    else:
+        # Legacy evidence contracts lacking structured blocks retain their
+        # previous text-only behavior, without accepting an internal marker.
+        raw_document = _policy_document_text(selected_page)
+        segments = [
+            segment
+            for segment in re.split(r"(?<=[.!?;])\s+|[\n\r]+", raw_document)
+            if segment.strip()
+        ]
+        channel_segments = [
+            (
+                f"{segments[index - 1]} {segment}"
+                if (
+                    index
+                    and _contains_phrase(
+                        segments[index - 1], _PRECEDING_RIGHTS_REQUEST_TERMS
+                    )
+                    and not _contains_phrase(segment, _GENERAL_CONTACT_CONTEXT_TERMS)
+                )
+                else segment
+            )
+            for index, segment in enumerate(segments)
+            if has_channel(segment)
+        ]
+        explicit = any(
+            not _contains_phrase(segment, _GENERAL_CONTACT_CONTEXT_TERMS)
+            and _contains_phrase(segment, _RIGHTS_CONTEXT_TERMS)
+            for segment in channel_segments
+        )
+        channel_segments_found = bool(channel_segments)
+
     if explicit:
         channel, confidence = "explicit", "high"
-    elif channel_segments:
+    elif channel_segments_found:
         channel, confidence = "generic", "medium"
     else:
         channel, confidence = "none", "high"
@@ -717,16 +1109,7 @@ def _data_categories(contract: EvidenceContract, attribution: dict) -> dict:
         return {"data_categories": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -756,16 +1139,7 @@ def _processing_purposes(contract: EvidenceContract, attribution: dict) -> dict:
         return {"processing_purposes": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -795,16 +1169,7 @@ def _declared_processing_basis(contract: EvidenceContract, attribution: dict) ->
         return {"declared_processing_basis": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -839,6 +1204,54 @@ def _declared_processing_basis(contract: EvidenceContract, attribution: dict) ->
     return {**evidence, "declared_processing_basis": basis, "confidence": confidence}
 
 
+def _recipient_clauses(segment: str) -> list[str]:
+    """Keep negation within the relevant independent provider statement.
+
+    The caller splits sentence endings; here contrastive conjunctions always
+    split, while "y/and" splits only if the following words introduce a new
+    provider-use or data-communication predicate. Noun/verb coordination
+    inside one assertion must stay intact.
+    """
+    clauses = []
+    for contrasted in _RECIPIENT_CLAUSE_SEPARATOR.split(segment):
+        for predicate in _RECIPIENT_INDEPENDENT_ADDITIVE_SEPARATOR.split(contrasted):
+            start = 0
+            for match in _RECIPIENT_INDEPENDENT_SUBJECT_SEPARATOR.finditer(predicate):
+                preceding = predicate[start:match.start()]
+                if not _RECIPIENT_PRECEDING_PREDICATE.search(_normalize(preceding)):
+                    continue
+                if preceding.strip():
+                    clauses.append(preceding.strip())
+                start = match.end()
+            if predicate[start:].strip():
+                clauses.append(predicate[start:].strip())
+    return clauses
+
+
+def _affirmative_processor_handling(clause: str) -> bool:
+    """Require a positive provider-data-processing declaration in one clause.
+
+    A supplier must not be considered present when the clause says "sin
+    proveedores" or "no utilizamos proveedores"; a negated processing verb
+    ("proveedores no tratan datos") also fails. A negative about another
+    subject in a different clause cannot suppress an affirmative statement.
+    """
+    normalized = _normalize(clause)
+    for match in _PROCESSOR_HANDLING_PATTERN.finditer(normalized):
+        statement = normalized[:match.end()]
+        if _NEGATED_PROVIDER_USE.search(statement):
+            continue
+        provider_to_processing = match.group(0)
+        if re.search(
+            r"\b(?:no|nunca|jamas|not|never|cannot|"
+            r"sin\b(?!\s+(?:embargo|duda|perjuicio)\b))\b",
+            provider_to_processing,
+        ):
+            continue
+        return True
+    return False
+
+
 def _data_recipients(contract: EvidenceContract, attribution: dict) -> dict:
     """Classify recipients only in PRV-003's selected inspected policy."""
 
@@ -851,16 +1264,7 @@ def _data_recipients(contract: EvidenceContract, attribution: dict) -> dict:
         return {"data_recipients": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -869,11 +1273,16 @@ def _data_recipients(contract: EvidenceContract, attribution: dict) -> dict:
         }
 
     segments = re.split(r"(?<=[.!?;])\s+|[\n\r]+", _policy_document_text(selected_page))
+    clauses = [
+        (index, clause)
+        for index, segment in enumerate(segments)
+        for clause in _recipient_clauses(segment)
+    ]
     communication_segments = [
-        segment for segment in segments
-        if _contains_phrase(segment, _RECIPIENT_COMMUNICATION_TERMS)
+        clause for _, clause in clauses
+        if _contains_phrase(clause, _RECIPIENT_COMMUNICATION_TERMS)
         and _contains_phrase(
-            segment, _GENERIC_RECIPIENT_TERMS + _EXPLICIT_RECIPIENT_CATEGORIES
+            clause, _GENERIC_RECIPIENT_TERMS + _EXPLICIT_RECIPIENT_CATEGORIES
         )
     ]
     negated_segments = [
@@ -884,6 +1293,21 @@ def _data_recipients(contract: EvidenceContract, attribution: dict) -> dict:
         segment for segment in communication_segments
         if segment not in negated_segments
     ]
+    # A named processor may declare processing without saying "share".
+    # Evaluate polarity within the clause; borrow categories from at most two
+    # preceding sentences only after affirmative processing is established.
+    processor_segments = [
+        " ".join(segments[max(0, index - 2):index] + [clause])
+        for index, clause in clauses
+        if _affirmative_processor_handling(clause)
+    ]
+    processor_segments = [
+        segment for segment in processor_segments
+        if _contains_phrase(
+            segment, _GENERIC_RECIPIENT_TERMS + _EXPLICIT_RECIPIENT_CATEGORIES
+        )
+    ]
+    positive_segments.extend(processor_segments)
     if any(
         _contains_phrase(segment, _EXPLICIT_RECIPIENT_CATEGORIES)
         for segment in positive_segments
@@ -910,16 +1334,7 @@ def _data_subject_rights(contract: EvidenceContract, attribution: dict) -> dict:
         return {"data_subject_rights": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -959,16 +1374,7 @@ def _data_retention(contract: EvidenceContract, attribution: dict) -> dict:
         return {"data_retention": "none", "confidence": "high"}
 
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -1009,16 +1415,7 @@ def _selected_policy_segments(
     if not source_urls:
         return {evidence_key: "none", "confidence": "high"}, []
     selected_url = source_urls[0]
-    selected_page = next(
-        (
-            page for page in contract.pages
-            if any(
-                observed and _public_source_url(observed) == selected_url
-                for observed in (page.url, page.requested_url)
-            )
-        ),
-        None,
-    )
+    selected_page = _selected_policy_page(contract, attribution.get("_selected_policy_url"))
     evidence = {"source_urls": [selected_url]}
     if selected_page is None:
         return {
@@ -1365,58 +1762,54 @@ def _contact_form(form: FormEvidence, contract: EvidenceContract) -> bool:
 def adapt_evidence(contract: EvidenceContract) -> dict[str, dict]:
     """Return deterministic, minimized evidence for the active controls."""
     sufficient = _inspection_sufficient(contract)
-    candidates = [(link, confidence) for link in contract.links for matched, confidence in [_privacy_match(link)] if matched]
-    policy_confidence = "high" if any(confidence == "high" for _, confidence in candidates) else "medium"
+    observed = _observed_policy_links(contract)
+    candidates = _policy_candidates(contract)
+    policy_confidence = "high" if any(confidence == "high" for _, confidence in observed) else "medium"
 
-    prv001 = {"confidence": policy_confidence if candidates else ("high" if sufficient else "low")}
+    prv001 = {"confidence": policy_confidence if observed else ("high" if sufficient else "low")}
     if sufficient:
-        prv001["policy_visible"] = bool(candidates)
+        # The crawler may exclude /blog/ or /news/, but the visible link
+        # still exists; non-inspection must not become a false absence.
+        prv001["policy_visible"] = bool(observed)
     else:
         prv001["technical_error"] = True
 
+    # PRV-003 and the adaptive planner resolve the *same* policy decision.
+    # A generic product page cannot borrow evidence from an explicit but
+    # uninspectable policy link.
+    prv003 = _resolved_policy_attribution(contract, observed, candidates)
+    if not sufficient:
+        prv003["technical_error"] = True
+        prv003["confidence"] = "low"
+
     prv002: dict = {
-        "policy_link_found": bool(candidates),
-        "confidence": policy_confidence if candidates else ("high" if sufficient else "low"),
+        "policy_link_found": bool(observed),
+        "confidence": policy_confidence if observed else ("high" if sufficient else "low"),
     }
-    if candidates:
-        successful_pages = {
-            _normalized_url(observed_url): page
-            for page in contract.pages
-            for observed_url in (page.url, page.requested_url)
-            if observed_url
-        }
-        error_urls = {_normalized_url(error["url"]) for error in contract.inspection.errors if error.get("url")}
-        candidate_urls = {_normalized_url(link.url) for link, _ in candidates}
-        successful_candidates = candidate_urls & successful_pages.keys()
-        failed_candidates = candidate_urls & error_urls
-        if successful_candidates:
+    if observed:
+        selected_url = prv003.get("_selected_policy_url")
+        selected_page = _selected_policy_page(contract, selected_url)
+        if selected_page is not None:
             prv002["policy_accessible"] = True
-            # A candidate link establishes visibility, but an HTTP success alone does
-            # not establish that the obtained page is relevant.  v0.1 only confirms
-            # relevance when the obtained page title supplies a clear corroborating
-            # signal; it never examines or retains full page content.
-            relevant = any(
-                _normalized_url(link.url) in successful_pages
-                and _contains_phrase(
-                    successful_pages[_normalized_url(link.url)].title or "",
-                    _PRIVACY_TERMS,
-                )
-                for link, _ in candidates
+            # Preserve the established PRV-002 evidence rule: an accessible
+            # document needs a title clearly associated with privacy.
+            prv002["policy_content_relevant"] = _contains_phrase(
+                selected_page.title or "", _PRIVACY_TERMS
             )
-            prv002["policy_content_relevant"] = relevant
-        elif failed_candidates:
+        elif selected_url and any(
+            _normalized_url(error["url"]) == _normalized_url(selected_url)
+            for error in contract.inspection.errors
+            if error.get("url") and _public_source_url(error["url"])
+        ):
             prv002["policy_accessible"] = False
             prv002["policy_content_relevant"] = False
         else:
+            # An unrelated inspected candidate cannot turn an uninspected
+            # or inaccessible selected policy into a positive result.
             prv002["technical_error"] = True
             prv002["confidence"] = "low"
     elif not sufficient:
         prv002["technical_error"] = True
-
-    prv003 = _policy_attribution(contract, candidates)
-    if not sufficient:
-        prv003["technical_error"] = True
-        prv003["confidence"] = "low"
 
     prv004 = _policy_date_or_version(contract, prv003)
     prv005 = _responsible_identification(contract, prv003)
@@ -1429,6 +1822,9 @@ def adapt_evidence(contract: EvidenceContract) -> dict[str, dict]:
     prv012 = _data_retention(contract, prv003)
     prv013 = _agency_complaint(contract, prv003)
     prv014 = _consent_withdrawal(contract, prv003)
+    # Raw query-bearing selection is strictly internal; never return it in
+    # evaluated controls, evidence, API responses, snapshots or logs.
+    prv003.pop("_selected_policy_url", None)
 
     personal_forms = [(form, confidence) for form in contract.forms for matched, confidence in [_personal_form(form)] if matched]
     personal_form_source_urls = _inspected_source_urls(

@@ -44,8 +44,130 @@ _FORM_CONTEXT_FORBIDDEN = (
     "form", "input", "select", "textarea", "button", "label", "legend",
 )
 _SUBSTANTIVE_TEXT_LENGTH = 40
+_POLICY_HEADING_RE = re.compile(
+    r"\b(?:pol[ií]tica de privacidad|privacy policy|aviso de privacidad|"
+    r"pol[ií]tica de protecci[oó]n de datos)\b", re.I,
+)
+_POLICY_METADATA_START_RE = re.compile(
+    r"^(?:versi[oó]n|revisi[oó]n|[uú]ltima actualizaci[oó]n|"
+    r"fecha de (?:actualizaci[oó]n|publicaci[oó]n|vigencia)|"
+    r"vigente desde|last updated|effective date|revision)\b", re.I,
+)
+_PLATFORM_VERSION_RE = re.compile(
+    r"\b(?:plataforma|platform|software|sistema|system|aplicaci[oó]n|app|producto)\b",
+    re.I,
+)
 _CONTENT_NOISE_ELEMENTS = ("script", "style", "template", "header", "nav", "footer", "aside", "form")
+# Keep Cloudflare email protection as structural, in-memory evidence.
+# Never insert a magic token into untrusted document text.
+_CF_EMAIL_HEX = re.compile(r"(?:[a-fA-F0-9]{2}){4,128}$")
+_CF_EMAIL_PATH = "/cdn-cgi/l/email-protection"
+_RIGHTS_BLOCK_TAGS = (
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "address",
+    "div", "section", "td", "th", "a", "span",
+)
+_RIGHTS_STRUCTURAL_TAGS = (
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "address",
+    "div", "section", "td", "th",
+)
 
+
+def _has_verified_email_markup(element: Tag) -> bool:
+    """Recognize real mailto/Cloudflare markup, never a token in page text.
+
+    Cloudflare addresses remain encoded. A standalone <a> or <span> must be
+    inspected itself, not only through its descendants.
+    """
+    anchors = ([element] if element.name == "a" else []) + element.find_all("a", href=True)
+    for anchor in anchors:
+        try:
+            parsed = urlsplit(str(anchor.get("href") or ""))
+        except ValueError:
+            # Broken URL syntax in an unrelated anchor is not email evidence.
+            continue
+        if parsed.scheme == "mailto" and EMAIL_RE.fullmatch(parsed.path or ""):
+            return True
+        if parsed.path == _CF_EMAIL_PATH and _CF_EMAIL_HEX.fullmatch(parsed.fragment or ""):
+            return True
+    marked = ([element] if element.has_attr("data-cfemail") else []) + element.find_all(
+        attrs={"data-cfemail": True}
+    )
+    return any(
+        "__cf_email__" in node.get("class", [])
+        and _CF_EMAIL_HEX.fullmatch(str(node.get("data-cfemail") or ""))
+        for node in marked
+    )
+
+
+def _document_root(soup: BeautifulSoup) -> Tag:
+    """Use the same substantive root for text and structural evidence."""
+    mains = soup.find_all("main")
+    candidate = mains[0] if len(mains) == 1 else None
+    if not isinstance(candidate, Tag) or len(_text(candidate)) < _SUBSTANTIVE_TEXT_LENGTH:
+        articles = [
+            article for article in soup.find_all("article")
+            if isinstance(article, Tag) and len(_text(article)) >= _SUBSTANTIVE_TEXT_LENGTH
+        ]
+        candidate = max(articles, key=lambda tag: len(_text(tag)), default=None)
+    root = candidate if isinstance(candidate, Tag) else (soup.body or soup)
+    # Preserve the legacy clean-content fallback when the selected main or
+    # article consists only of navigation/header material.
+    clean = deepcopy(root)
+    for removable in clean.find_all(_CONTENT_NOISE_ELEMENTS):
+        removable.decompose()
+    if len(_text(clean)) < _SUBSTANTIVE_TEXT_LENGTH:
+        return soup.body or soup
+    return root
+
+
+def _rights_channel_blocks(soup: BeautifulSoup) -> tuple[tuple[str, bool, int], ...]:
+    """Document blocks with trusted email-presence flags and section boundaries.
+
+    Strings remain untrusted document text; booleans come only from inspected
+    mailto/Cloudflare HTML. Adjacent blocks may share rights context only inside
+    their actual containing <section>, never across sibling sections.
+    """
+    clean_root = deepcopy(_document_root(soup))
+    for removable in clean_root.find_all(_CONTENT_NOISE_ELEMENTS):
+        removable.decompose()
+    groups: dict[int, int] = {}
+    result: list[tuple[str, bool, int]] = []
+    total_chars = 0
+    emitted: set[int] = set()
+    for node in clean_root.find_all(_RIGHTS_BLOCK_TAGS):
+        # Split structural descendants, but keep inline <a>/<span> together
+        # with their containing paragraph, cell or wrapper when appropriate.
+        if node.name in {"div", "section", "td", "th"} and node.find(
+            _RIGHTS_STRUCTURAL_TAGS
+        ):
+            continue
+        if any(id(parent) in emitted for parent in node.parents):
+            continue
+        # Only standalone spans carrying an actual channel are relevant.
+        # Ordinary styling spans must not consume the extraction text budget.
+        if node.name == "span" and not (
+            EMAIL_RE.search(_text(node)) or _has_verified_email_markup(node)
+        ):
+            continue
+        value = _text(node)
+        if not value:
+            continue
+        remaining = CONTENT_TEXT_LIMIT - total_chars
+        if remaining <= 0:
+            break
+        value = value[:remaining]
+        total_chars += len(value)
+        section = node if node.name == "section" else node.find_parent("section")
+        identity = id(section) if section is not None else id(clean_root)
+        if identity not in groups:
+            groups[identity] = len(groups)
+        result.append((value, _has_verified_email_markup(node), groups[identity]))
+        emitted.add(id(node))
+    if not result:
+        value = _text(clean_root)[:CONTENT_TEXT_LIMIT]
+        if value:
+            result.append((value, _has_verified_email_markup(clean_root), 0))
+    return tuple(result)
 
 @dataclass
 class PageExtraction:
@@ -58,6 +180,8 @@ class PageExtraction:
     preferences_detected: bool = False
     mixed_content: bool = False
     content_text: str | None = None
+    policy_header_reference: str | None = None
+    rights_channel_blocks: tuple[tuple[str, bool, int], ...] | None = None
 
 
 def _text(tag: Tag) -> str:
@@ -66,27 +190,37 @@ def _text(tag: Tag) -> str:
 
 def _clean_content_text(soup: BeautifulSoup) -> str | None:
     """Return a bounded main-content sample without mutating extraction DOM."""
-
-    mains = soup.find_all("main")
-    candidate = mains[0] if len(mains) == 1 else None
-    if not isinstance(candidate, Tag) or len(_text(candidate)) < _SUBSTANTIVE_TEXT_LENGTH:
-        substantive_articles = [
-            article for article in soup.find_all("article")
-            if isinstance(article, Tag) and len(_text(article)) >= _SUBSTANTIVE_TEXT_LENGTH
-        ]
-        candidate = max(substantive_articles, key=lambda article: len(_text(article)), default=None)
-
-    def cleaned_text(root: Tag) -> str:
-        clean_root = deepcopy(root)
-        for removable in clean_root.find_all(_CONTENT_NOISE_ELEMENTS):
-            removable.decompose()
-        return _text(clean_root)
-
-    content = cleaned_text(candidate) if isinstance(candidate, Tag) else ""
-    if len(content) < _SUBSTANTIVE_TEXT_LENGTH:
-        fallback = soup.body if isinstance(soup.body, Tag) else soup
-        content = cleaned_text(fallback)
+    clean_root = deepcopy(_document_root(soup))
+    for removable in clean_root.find_all(_CONTENT_NOISE_ELEMENTS):
+        removable.decompose()
+    content = _text(clean_root)
     return content[:CONTENT_TEXT_LIMIT] if len(content) >= _SUBSTANTIVE_TEXT_LENGTH else None
+
+
+def _policy_header_reference(soup: BeautifulSoup) -> str | None:
+    """Read explicit date/version metadata from a policy document's own header.
+
+    Only a standalone metadata element beneath a policy heading inside the
+    main document qualifies. Navigation text, platform versions, and headings
+    that merely link to a policy do not.
+    """
+    mains = soup.find_all("main")
+    if len(mains) != 1:
+        return None
+    for header in mains[0].find_all("header"):
+        if not isinstance(header.parent, Tag) or header.parent.name not in {"main", "article"}:
+            continue
+        title = header.find(["h1", "h2"], recursive=False)
+        if not isinstance(title, Tag) or not _POLICY_HEADING_RE.search(_text(title)):
+            continue
+        for metadata in header.find_all(["p", "small", "time"], recursive=False):
+            reference = _text(metadata)
+            if (
+                _POLICY_METADATA_START_RE.search(reference)
+                and not _PLATFORM_VERSION_RE.search(reference)
+            ):
+                return reference[:320]
+    return None
 
 
 def _label(control: Tag, soup: BeautifulSoup) -> str:
@@ -254,13 +388,38 @@ def _links(soup: BeautifulSoup, source_url: str) -> list[LinkEvidence]:
     seen: set[str] = set()
     for anchor in soup.find_all("a", href=True):
         href = str(anchor["href"]).strip()
-        if not href or href.startswith("#") or urlsplit(href).scheme.lower() in {"javascript", "data", "mailto", "tel"}:
+        if not href or href.startswith("#"):
             continue
-        url = urljoin(source_url, href)
+        try:
+            if urlsplit(href).scheme.lower() in {"javascript", "data", "mailto", "tel"}:
+                continue
+            url = urljoin(source_url, href)
+            normalize_url(url)  # Validate syntax/port without altering link identity.
+        except (TypeError, ValueError):
+            # Untrusted HTML can contain malformed IPv6, ports or URL syntax.
+            # Keep scanning other anchors instead of failing the diagnosis.
+            continue
         if url not in seen:
             seen.add(url)
             result.append(LinkEvidence(url, _text(anchor), source_url))
     return result
+
+
+def _form_action_url(source_url: str, action: str | None) -> str:
+    """Resolve an inert form action, without inventing a valid endpoint.
+
+    An omitted/empty action submits to the containing page per HTML rules.
+    An explicitly malformed URL is unknown; never replace it with the
+    containing page (which would falsely imply secure form transport).
+    """
+    if not action:
+        return source_url
+    try:
+        resolved = urljoin(source_url, action)
+        normalize_url(resolved)  # Detect malformed IPv6 and invalid/out-of-range ports.
+        return resolved
+    except (TypeError, ValueError):
+        return ""
 
 
 def _forms(soup: BeautifulSoup, source_url: str) -> list[FormEvidence]:
@@ -286,13 +445,17 @@ def _forms(soup: BeautifulSoup, source_url: str) -> list[FormEvidence]:
         for anchor in context.find_all("a", href=True):
             signal = f"{_text(anchor)} {anchor['href']}".lower()
             if any(term in signal for term in PRIVACY_SIGNALS):
-                url = urljoin(source_url, str(anchor["href"]))
+                try:
+                    url = urljoin(source_url, str(anchor["href"]))
+                    normalize_url(url)
+                except (TypeError, ValueError):
+                    continue
                 if url not in seen_privacy_links:
                     seen_privacy_links.add(url)
                     privacy_links.append(LinkEvidence(url, _text(anchor), source_url))
         results.append(FormEvidence(
             source_url=source_url,
-            action=urljoin(source_url, str(form.get("action") or source_url)),
+            action=_form_action_url(source_url, str(form.get("action") or "").strip()),
             method=str(form.get("method") or "get").lower(),
             fields=fields,
             checkboxes=checkboxes,
@@ -346,6 +509,7 @@ def extract_page(html: str, source_url: str) -> PageExtraction:
         removable.decompose()
     visible_text = _text(soup)
     content_text = _clean_content_text(soup)
+    policy_header_reference = _policy_header_reference(soup)
     visible = visible_text.lower()
     return PageExtraction(
         title=title,
@@ -353,6 +517,8 @@ def extract_page(html: str, source_url: str) -> PageExtraction:
         # without retaining the complete untrusted document.
         visible_text=visible_text[:4000],
         content_text=content_text,
+        policy_header_reference=policy_header_reference,
+        rights_channel_blocks=_rights_channel_blocks(soup),
         links=_links(soup, source_url),
         forms=_forms(soup, source_url),
         contacts=_contacts(soup, source_url),
@@ -387,6 +553,8 @@ def build_evidence(
             requested_url=page.requested_url,
             visible_text=extracted.visible_text,
             content_text=extracted.content_text,
+            policy_header_reference=extracted.policy_header_reference,
+            rights_channel_blocks=extracted.rights_channel_blocks,
         ))
         links.extend(extracted.links)
         forms.extend(extracted.forms)
