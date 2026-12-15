@@ -162,8 +162,32 @@ assert.match(html, /Ver qué revisamos/);
 assert.equal(elements.get('diagnostic-controls').children.length, 5);
 assert.equal(
   elements.get('diagnostic-controls').children.reduce((total, area) => total + area.children[1].children.length, 0),
-  19,
+  21,
 );
+const resultAreas = elements.get('diagnostic-areas').children;
+const controlAreas = elements.get('diagnostic-controls').children;
+const rowBadge = (row) => row.children[1].children[0];
+assert.deepEqual(controlAreas.map((area) => area.children[1].children.length), [14, 4, 1, 1, 1]);
+const forms = controlAreas[1].children[1].children;
+const cookie = controlAreas[2].children[1].children[0];
+assert.equal(rowBadge(forms[0]).textContent, 'Detectado');
+assert.equal(rowBadge(forms[0]).className, 'privacy-state privacy-state--neutral');
+assert.equal(rowBadge(forms[1]).textContent, 'Bien');
+assert.equal(forms[1].children[1].children.length, 1);
+assert.equal(resultAreas[2].children[1].textContent, 'Informativo');
+assert.equal(resultAreas[2].children[1].className, 'privacy-state privacy-state--neutral');
+assert.equal(controlAreas[2].children[0].textContent, 'Cookies');
+assert.equal(rowBadge(cookie).textContent, 'Detectado');
+
+context.renderDiagnosticForTest({
+  ...baseDiagnostic, framework_version: '0.10', scoring_version: '0.2',
+  controls: controls.map((row) => row.control_code === 'PRV-201' ? { ...row, result: 'not_applicable' } : row),
+}, 'https://example.com');
+assert.equal(elements.get('privacy-score').hidden, true);
+assert.equal(elements.get('score-status').textContent, 'Cobertura no verificable');
+assert.equal(rowBadge(elements.get('diagnostic-controls').children[2].children[1].children[0]).textContent, 'No detectado');
+context.renderDiagnosticForTest(baseDiagnostic, 'https://example.com');
+
 assert.equal(elements.get('diagnostic-priorities').children.length, 1);
 assert.equal(elements.get('privacy-correction-offer').hidden, false);
 assert.equal(context.currentDiagnosticIdForTest(), 'DIAG-A');
@@ -184,7 +208,7 @@ assert.doesNotThrow(() => context.renderDiagnosticForTest({
 }, 'https://example.com'));
 assert.equal(
   elements.get('diagnostic-controls').children.reduce((total, area) => total + area.children[1].children.length, 0),
-  19,
+  21,
 );
 const transparencyItems = elements.get('diagnostic-controls').children[0].children[1].children;
 assert.equal(transparencyItems[1].children[1].children[0].textContent, 'No pudimos revisarlo');

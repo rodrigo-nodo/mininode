@@ -28,7 +28,7 @@ class PrivacyResultStaticTests(unittest.TestCase):
         self.assertIn('class="privacy-offer-details"', summary)
 
     def test_saved_review_copy_identifies_exact_analyzed_hostname(self):
-        self.assertIn('app.js?v=pwqa01-main014', HTML)
+        self.assertRegex(HTML, r'src="app\.js\?v=[^"]+"')
         self.assertIn('id="privacy-saved-note-description"', HTML)
         self.assertIn('id="privacy-saved-standalone-description"', HTML)
         self.assertNotIn('Este resultado ya está en tu espacio Mininode.', HTML)
@@ -206,16 +206,16 @@ class PrivacyResultStaticTests(unittest.TestCase):
         config = APP.split("const privacyAreas = [", 1)[1].split("const resultLabels", 1)[0]
         codes = re.findall(r"code: '(PRV-\d+)'", config)
 
-        self.assertEqual(len(codes), 19)
-        self.assertEqual(len(set(codes)), 19)
+        self.assertEqual(len(codes), 21)
+        self.assertEqual(len(set(codes)), 21)
         self.assertEqual(config.count("name: 'Transparencia'"), 1)
         self.assertEqual(config.count("name: 'Formularios'"), 1)
         self.assertEqual(config.count("name: 'Cookies'"), 1)
         self.assertEqual(config.count("name: 'Contacto'"), 1)
         self.assertEqual(config.count("name: 'Seguridad'"), 1)
-        self.assertEqual(config.count("name: '") - 19, 5)
+        self.assertEqual(config.count("name: '") - 21, 5)
         self.assertEqual(len(re.findall(r"PRV-0\d\d", config)), 14)
-        self.assertEqual(len(re.findall(r"PRV-10[14]", config)), 2)
+        self.assertEqual(len(re.findall(r"PRV-10[1-4]", config)), 4)
         self.assertEqual(config.count("PRV-201"), 1)
         self.assertEqual(config.count("PRV-301"), 1)
         self.assertEqual(config.count("PRV-501"), 1)
@@ -267,7 +267,9 @@ class PrivacyResultStaticTests(unittest.TestCase):
         self.assertNotIn("PRV-", HTML)
         self.assertNotIn("diagnostic-coverage", HTML)
         self.assertIn("Ver qué revisamos", HTML)
-        self.assertIn("19 puntos en 5 áreas", HTML)
+        self.assertIn("Consideramos 21 puntos de privacidad en 5 áreas.", HTML)
+        self.assertIn("21 puntos en 5 áreas", HTML)
+        self.assertNotIn("19 puntos", HTML)
 
     def test_priorities_and_new_activation_intent_are_preserved(self):
         self.assertIn(".slice(0, 3)", APP)
