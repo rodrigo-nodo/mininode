@@ -74,11 +74,13 @@ const privacyAreas = [
   {
     name: 'Formularios',
     controls: [
-      { code: 'PRV-101', name: 'Recopilación de datos personales' },
-      { code: 'PRV-104', name: 'Información o consentimiento en formularios' },
+      { code: 'PRV-101', name: 'Formularios que recopilan datos personales', informational: true },
+      { code: 'PRV-102', name: 'Envío seguro del formulario' },
+      { code: 'PRV-103', name: 'Finalidad visible del formulario', informational: true },
+      { code: 'PRV-104', name: 'Información de privacidad asociada al formulario', informational: true },
     ],
   },
-  { name: 'Cookies', controls: [{ code: 'PRV-201', name: 'Uso o información sobre cookies' }] },
+  { name: 'Cookies', controls: [{ code: 'PRV-201', name: 'Cookies observadas', informational: true }] },
   { name: 'Contacto', controls: [{ code: 'PRV-301', name: 'Canal de contacto visible' }] },
   { name: 'Seguridad', controls: [{ code: 'PRV-501', name: 'HTTPS activo' }] },
 ];
@@ -117,6 +119,26 @@ const resultLabels = {
   not_detected: { label: 'Necesita atención', className: 'attention' },
   not_evaluable: { label: 'No pudimos revisarlo', className: 'neutral' },
   not_applicable: { label: 'No aplica', className: 'neutral' },
+  informational: { label: 'Informativo', className: 'neutral' },
+};
+
+const informationalLabels = {
+  detected: 'Detectado',
+  partial: 'Parcialmente detectado',
+  not_detected: 'No detectado',
+  not_evaluable: 'No pudimos revisarlo',
+  not_applicable: 'No aplica',
+};
+
+const renderControlState = (control, value) => {
+  if (!control.informational) {
+    return Object.hasOwn(resultLabels, value) ? resultLabels[value] : resultLabels.not_evaluable;
+  }
+  // Framework 0.10 cookie snapshots used not_applicable before PRV-201 was observational.
+  const label = control.code === 'PRV-201' && value === 'not_applicable'
+    ? informationalLabels.not_detected
+    : (Object.hasOwn(informationalLabels, value) ? informationalLabels[value] : informationalLabels.not_evaluable);
+  return { label, className: 'neutral' };
 };
 
 const normalizeUrl = (value) => {
@@ -214,7 +236,8 @@ const renderAreasAndControls = (controls) => {
   );
 
   privacyAreas.forEach((area) => {
-    const areaResult = resultLabels[getAreaResult(area, controlsByCode)];
+    const isInformational = area.controls.length > 0 && area.controls.every((control) => control.informational);
+    const areaResult = resultLabels[isInformational ? 'informational' : getAreaResult(area, controlsByCode)];
     const areaSummary = appendTextElement(diagnosticAreas, 'article', '', 'privacy-area');
     const areaInfoButton = appendTextElement(areaSummary, 'button', '', 'privacy-area__info');
     areaInfoButton.type = 'button';
@@ -225,13 +248,16 @@ const renderAreasAndControls = (controls) => {
     appendTextElement(areaSummary, 'p', areaResult.label, `privacy-state privacy-state--${areaResult.className}`);
 
     const areaDetail = appendTextElement(diagnosticControls, 'section', '', 'privacy-control-area');
-    appendTextElement(areaDetail, 'h4', `${area.name} · ${area.controls.length} ${area.controls.length === 1 ? 'punto' : 'puntos'}`);
+    const detailHeading = isInformational
+      ? area.name
+      : `${area.name} · ${area.controls.length} ${area.controls.length === 1 ? 'punto' : 'puntos'}`;
+    appendTextElement(areaDetail, 'h4', detailHeading);
     const list = appendTextElement(areaDetail, 'ul', '', 'privacy-control-list');
 
     area.controls.forEach((control) => {
       const item = appendTextElement(list, 'li', '', 'privacy-control');
       appendTextElement(item, 'span', control.name, 'privacy-control__name');
-      const result = resultLabels[controlsByCode.get(control.code)?.result] || resultLabels.not_evaluable;
+      const result = renderControlState(control, controlsByCode.get(control.code)?.result);
       const badges = appendTextElement(item, 'span', '', 'privacy-control__badges');
       appendTextElement(badges, 'span', result.label, `privacy-state privacy-state--${result.className}`);
       if (control.informational) {
